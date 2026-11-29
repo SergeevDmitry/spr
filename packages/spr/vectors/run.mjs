@@ -78,6 +78,7 @@ export function runVectors(v) {
     same(`consent: ${c.name}: rules broken`, ids(r.violations), ids(c.violations));
     same(`consent: ${c.name}: claims beyond the facts`, ids(r.misstated), ids(c.misstated));
     same(`consent: ${c.name}: rules the facts cannot settle`, ids(r.unverified), ids(c.unverified));
+    if (c.no_intent) same(`consent: ${c.name}: outflows with no intent`, [...r.no_intent].sort().join(" "), [...c.no_intent].sort().join(" "));
   }
   // Period statements (section 8.2): the same problems, by rule ID; a statement built from the records is the same.
   for (const c of v.period_cases ?? []) {

@@ -332,8 +332,25 @@ function paymentRules(p, ip, withdrawals) {
 //   violations: [{ rule, name, record_id | intent_id, detail }]   a payment (or intent) that breaks a rule
 //   misstated:  [{ rule, name, record_id, detail }]               a record that claims more than its facts show (M1, B1)
 //   unverified: [{ rule, name, record_id, detail }]               a rule the facts in the set cannot settle
+//   no_intent:  [record_id]                                        outflows with no intent in the set, each also
+//                                                                  unsettled on every rule that needs one
+export const RULES_NEEDING_AN_INTENT = ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C9"];
+// The last line a checker prints about consent, whatever its exit code.
+export function consentSummary(consent, strict = false) {
+  const { violations = [], unverified = [], no_intent: noIntent = [] } = consent ?? {};
+  const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  if (!violations.length && !unverified.length) return "Consent rules (RFC 0002, proposed): every payment kept them";
+  const bare = new Set(noIntent);
+  const parts = [];
+  if (violations.length) parts.push(plural(violations.length, "rule broken", "rules broken"));
+  if (noIntent.length) parts.push(plural(noIntent.length, "outflow with no intent", "outflows with no intent"));
+  const other = unverified.filter((x) => !bare.has(x.record_id)).length;
+  if (other) parts.push(plural(other, "rule unsettled", "rules unsettled"));
+  return `Consent rules (RFC 0002, proposed): ${parts.join(", ")}` +
+    (violations.length && !strict ? ". Add --consent to exit with 3 when a rule is broken" : "");
+}
 export function checkConsent({ intents = [], withdrawals = [], records = [] } = {}) {
-  const violations = [], misstated = [], unverified = [];
+  const violations = [], misstated = [], unverified = [], noIntent = [];
   const named = (x) => ({ ...x, name: CONSENT_RULES[x.rule].name });
   // I1: one intent ID, one content.
   const byId = new Map();
@@ -378,6 +395,13 @@ export function checkConsent({ intents = [], withdrawals = [], records = [] } = 
   const totals = new Map(), nonces = new Map(), invoices = new Map();
   for (const p of cur) {
     const ip = p.intent?.intent_id ? intentOf(p) : null;
+    // An outflow with nothing declared before it: no rule that needs an intent can be kept or broken, so each is
+    // unsettled, and the payment is counted on its own so the report never reads clean.
+    if (!ip) {
+      const why = p.intent?.intent_id ? `its intent ${p.intent.intent_id} is not in the set` : "no intent was declared for this payment";
+      noIntent.push(p.record_id);
+      for (const id of RULES_NEEDING_AN_INTENT) unverified.push(named({ rule: id, record_id: p.record_id, detail: why }));
+    }
     if (ip) {
       const { broken, unverified: u } = paymentRules(p, ip, withdrawalsOf(ip));
       for (const x of broken) violations.push(named({ ...x, record_id: p.record_id }));
@@ -406,7 +430,7 @@ export function checkConsent({ intents = [], withdrawals = [], records = [] } = 
       else if (!first) invoices.set(k, { key: paymentOf(p), record_id: p.record_id });
     }
   }
-  return { ok: violations.length === 0 && misstated.length === 0, violations, misstated, unverified };
+  return { ok: violations.length === 0 && misstated.length === 0, violations, misstated, unverified, no_intent: noIntent };
 }
 
 // ---- 8.2 period statements (RFC 0003) --------------------------------------------------------------------
@@ -696,5 +720,5 @@ export function verifyPackage(read, opts = {}) {
   const ok = results.every((r) => r.ok);
   return { kind, ok, trust, signers: [...signers], expected_keys: expected, buyer_signers: [...buyerSigners],
     passed: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length, results,
-    consent: { ok: consent.violations.length === 0, violations: consent.violations, unverified: consent.unverified } };
+    consent: { ok: consent.violations.length === 0, violations: consent.violations, unverified: consent.unverified, no_intent: consent.no_intent } };
 }

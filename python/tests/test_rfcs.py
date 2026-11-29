@@ -62,15 +62,22 @@ class ConsentInAPackage(unittest.TestCase):
             now.set(at)
             book.seal(rail="x402", source_id=n, amount_minor=20000, currency="USDC", intent_id=i["intent_id"], invoice_ref="INV-7",
                       counterparty_id="wallet:0xabc0000000000000000000000000000000000001")
+        # A third payment with nothing declared before it: never silent.
+        now.set("2026-11-02T10:07:00Z")
+        book.seal(rail="x402", source_id="0xaa03", amount_minor=5000, currency="USDC", counterparty_id="wallet:0xbee0000000000000000000000000000000000003")
         book.export_package(self.out, overwrite=True)
         v = spr.verify_folder(self.out, expected_keys=[book.key_id])
         self.assertTrue(v["ok"], [r for r in v["results"] if not r["ok"]])
         self.assertEqual(sorted(x["rule"] for x in v["consent"]["violations"]), ["C7", "C8"])
+        self.assertEqual(len(v["consent"]["no_intent"]), 1)
+        self.assertEqual(sorted(x["rule"] for x in v["consent"]["unverified"]), sorted(spr.RULES_NEEDING_AN_INTENT))
         cli = subprocess.run([sys.executable, "-m", "spr", self.out, "--key", book.key_id], capture_output=True, text=True,
                              cwd=os.path.join(HERE, ".."))
         # Listed either way; the exit code says so only when asked, since the book truthfully recorded both payments.
         self.assertEqual(cli.returncode, 0, cli.stdout + cli.stderr)
         self.assertIn("rule C7 (within_intent_total)", cli.stdout)
+        self.assertIn("NO INTENT", cli.stdout)
+        self.assertTrue(cli.stdout.strip().splitlines()[-1].startswith("Consent rules (RFC 0002, proposed): 2 rules broken, 1 outflow with no intent. Add --consent"))
         strict = subprocess.run([sys.executable, "-m", "spr", self.out, "--key", book.key_id, "--consent"], capture_output=True,
                                 text=True, cwd=os.path.join(HERE, ".."))
         self.assertEqual(strict.returncode, 3, strict.stdout + strict.stderr)

@@ -56,7 +56,7 @@ A record dated in a closed period and sealed after it closed makes the statement
 
 ## What it does not prove
 
-A company can still leave a payment out before it seals a statement. The statement makes later omissions detectable and gaps between periods visible. It does not replace reconciling to the rail itself (a wallet's on-chain history, a processor's balance), which is how an auditor tests completeness against an outside source. The statement gives that reconciliation a fixed, sealed list to work from.
+A company can still leave a payment out before it seals a statement. The statement makes later omissions detectable and gaps between periods visible. Until question 4 is decided, a statement also shows when a period was closed and by which key, but not that the key belonged to someone independent of the agent: any key that can seal a record can seal a statement, and a restatement, with a reason of its own choosing. It does not replace reconciling to the rail itself (a wallet's on-chain history, a processor's balance), which is how an auditor tests completeness against an outside source. The statement gives that reconciliation a fixed, sealed list to work from.
 
 ## Compatibility
 
@@ -83,8 +83,13 @@ A statement holds counts, hashes and totals, which reveal the size of a company'
 1. Should a statement be required before a book's records for a period can be posted to the general ledger?
 2. Should `totals` also be given by account?
 3. Should a statement carry an independent timestamp (RFC 3161), as records can?
+4. Who may close a period? An auditor who sees `closed_at` will ask whether the agent's own key could have set it. Options: a statement must be sealed by a key that sealed no record in the period; keys carry a role, and only a key marked for closing can seal a statement; or a statement carries a second signature, from finance. This is a governance call as much as a format one.
 
 Comment on the pull request that adds this file, or write to hello@luca.network.
+
+## Changes during comment
+
+- 29 November 2026, after review: question 4, on who may close a period, and a sentence on what a statement shows about the closing key until it is decided.
 
 ## Decision
 

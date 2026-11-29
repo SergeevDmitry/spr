@@ -41,12 +41,14 @@ For C8, the payee is `counterparty_ref.identifier` where the record has one, and
 
 **Facts the set cannot settle.** Where a record gives no time (`occurred_at` is null), C1, C2, C3 and C9 cannot be worked out; where the intent names a payee and the record names none, C5 cannot. A checker MUST report these as unsettled, by rule ID, and MUST NOT report them as kept or broken.
 
+**An outflow with no intent.** Where the current version of an outflow names no intent, or names one that is not in the set, none of C1 to C7 and C9 can be worked out. A checker MUST report each of them as unsettled for that payment, and MUST also count such outflows on their own, so that a payment with nothing declared before it is never silent. A payment received (an inflow) is not counted.
+
 ## The change to `SPEC.md`
 
 A new section 5.1, "Consent rules", with the table above, and these requirements:
 
 - A checker MUST work out each rule from the sealed intents, withdrawals and records it is given, and MUST NOT take a record's `consent` member as evidence that a rule was kept.
-- A checker MUST report each payment that breaks a rule, with the rule's ID, and each rule it cannot settle.
+- A checker MUST report each payment that breaks a rule, with the rule's ID, each rule it cannot settle, and each outflow with no intent.
 - A checker MUST fail a package in which a record claims a rule was kept, or claims `within_consent: true`, when the facts show the rule was broken (M1), or says `bound` when it is not (B1).
 - A package can be intact (every seal and core field checks) and still hold a payment that breaks a rule: a book records what happened, including a payment made outside its intent. A checker reports the two separately.
 
@@ -60,11 +62,11 @@ The reference library, the SDKs and both checkers implement this RFC from versio
 
 ## Test vectors
 
-`packages/spr/vectors/proposed.json`, section `consent_cases`: 20 cases, at least one breaking each rule above, each with the rule IDs a checker must report. Run them with `spr-verify --vectors --proposed` or `python -m spr --vectors --proposed`. They join `vectors.json`, and conformance, when this RFC is accepted.
+`packages/spr/vectors/proposed.json`, section `consent_cases`: 23 cases, at least one breaking each rule above, each with the rule IDs a checker must report, and three for payments with no intent. Run them with `spr-verify --vectors --proposed` or `python -m spr --vectors --proposed`. They join `vectors.json`, and conformance, when this RFC is accepted.
 
 ## How a checker reports
 
-`spr-verify` and `python -m spr` list each broken rule as `BREAKS rule C4 (within_intent_cap): <record> <detail>`. With `--consent` they exit with code 3 when the package is intact but a payment breaks a rule; otherwise they exit 0, as before, since a book may truthfully record a payment made outside its intent. A check that fails still exits 1. `verifyPackage` and `verify_package` return the findings in `consent`.
+`spr-verify` and `python -m spr` list each broken rule as `BREAKS rule C4 (within_intent_cap): <record> <detail>`, and each outflow with no intent as `NO INTENT`. Whatever the exit code, their last line counts the findings, for example `Consent rules (RFC 0002, proposed): 1 rule broken, 2 outflows with no intent`, so that a run with no flag cannot read clean when a rule was broken. With `--consent` they exit with code 3 when the package is intact but a payment breaks a rule; otherwise they exit 0, as before, since a book may truthfully record a payment made outside its intent. A check that fails still exits 1. `verifyPackage` and `verify_package` return the findings in `consent`.
 
 ## Security and privacy
 
@@ -81,8 +83,14 @@ No new data is sealed or shared. The rules read only what a package already hold
 1. Should 120 seconds of clock difference be fixed by the format, or set by each book and sealed in it?
 2. Should C5 be broken, rather than unsettled, when the intent names a payee and the record names none?
 3. Should C7 count refunds against the total?
+4. Should an outflow with no intent break C1, rather than leave C1 to C7 and C9 unsettled? This RFC leaves them unsettled, because the format allows a record with no intent (a payment read from the rail, or made outside an SDK), and whether every outflow needs one is a policy for each book.
+5. Should `--consent` also exit with 3 when an outflow has no intent?
 
 Comment on the pull request that adds this file, or write to hello@luca.network.
+
+## Changes during comment
+
+- 29 November 2026, after review: an outflow with no intent, or naming one that is not in the set, is reported as unsettled on C1 to C7 and C9 and counted on its own; before, it produced no finding at all. The checkers' last line now counts the consent findings whatever the exit code. Three test cases added. Questions 4 and 5 added.
 
 ## Decision
 

@@ -20,7 +20,7 @@
 import { readFileSync, existsSync, lstatSync, realpathSync } from "node:fs";
 import { join, dirname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { verifyPackage, PACKAGE_FILES } from "../index.mjs";
+import { verifyPackage, PACKAGE_FILES, RULES_NEEDING_AN_INTENT, consentSummary } from "../index.mjs";
 import { runVectors } from "../vectors/run.mjs";
 
 const args = process.argv.slice(2);
@@ -67,12 +67,16 @@ else {
     : out.trust === "expected-key" ? "verified against the company key you gave"
     : "consistency only: these checks use the keys inside the package; pass --key with the company's public key to check whose it is";
   console.log(`\n${out.passed} passed, ${out.failed} failed · ${tail}`);
-  const { violations, unverified } = out.consent;
+  // The consent findings are listed, and counted on the last line, whatever the exit code: a book may truthfully hold a
+  // payment made outside its intent, and the count is what keeps it from being waved through.
+  const { violations, unverified, no_intent: noIntent = [] } = out.consent;
+  const bare = new Set(noIntent), settledElsewhere = unverified.filter((x) => !bare.has(x.record_id));
   if (violations.length || unverified.length) {
     console.log("\n  Consent rules (RFC 0002, proposed)");
     for (const x of violations) console.log(`  BREAKS     rule ${x.rule} (${x.name}): ${x.record_id ?? `intent ${x.intent_id}`}\n        ${x.detail}`);
-    for (const x of unverified) console.log(`  UNSETTLED  rule ${x.rule} (${x.name}): ${x.record_id}\n        ${x.detail}`);
+    for (const id of noIntent) console.log(`  NO INTENT  ${id}: rules ${RULES_NEEDING_AN_INTENT.join(", ")} unsettled\n        ${unverified.find((x) => x.record_id === id)?.detail ?? ""}`);
+    for (const x of settledElsewhere) console.log(`  UNSETTLED  rule ${x.rule} (${x.name}): ${x.record_id}\n        ${x.detail}`);
   }
-  console.log(violations.length ? `${violations.length} payment rule${violations.length === 1 ? "" : "s"} broken` : "Every payment kept its consent rules");
+  console.log(consentSummary(out.consent, args.includes("--consent")));
 }
 process.exit(out.failed ? 1 : args.includes("--consent") && out.consent.violations.length ? 3 : 0);
