@@ -2020,6 +2020,225 @@
       "violations": [],
       "misstated": [],
       "unverified": []
+    },
+    {
+      "name": "a payment with no intent declared",
+      "intents": [
+        {
+          "schema": "luca.intent/0.1",
+          "intent_id": "int_consent_000000000001",
+          "purpose": "Market data for the pricing model",
+          "max_amount_minor": 300000,
+          "currency": "USDC",
+          "declared_at": "2026-10-21T17:00:00Z",
+          "expires_at": "2026-10-24T17:00:00Z",
+          "payee": {
+            "scheme": "wallet",
+            "value": "0xAbC0000000000000000000000000000000000001"
+          },
+          "mandate": {
+            "id": "mdt_research",
+            "valid_from": "2026-10-01T00:00:00Z",
+            "valid_until": "2026-10-31T23:59:59Z"
+          }
+        }
+      ],
+      "records": [
+        {
+          "schema": "luca.record/0.7",
+          "record_id": "LR-X402-C000000024-v1",
+          "version": 1,
+          "supersedes": null,
+          "entity": "Example Co",
+          "rail": "x402",
+          "direction": "outflow",
+          "source": {
+            "id": "0xc000000000000000000000000000000000000000000000000000000000000024"
+          },
+          "state": "cleared",
+          "amount_minor": 100000,
+          "currency": "USDC",
+          "occurred_at": "2026-10-22T10:00:00Z",
+          "settled_on": "2026-10-22",
+          "counterparty_ref": {
+            "type": "organization",
+            "identifier": {
+              "scheme": "wallet",
+              "value": "0xabc0000000000000000000000000000000000001"
+            }
+          },
+          "intent": null,
+          "consent": null
+        }
+      ],
+      "violations": [],
+      "misstated": [],
+      "unverified": [
+        {
+          "rule": "C1",
+          "record_id": "LR-X402-C000000024-v1"
+        },
+        {
+          "rule": "C2",
+          "record_id": "LR-X402-C000000024-v1"
+        },
+        {
+          "rule": "C3",
+          "record_id": "LR-X402-C000000024-v1"
+        },
+        {
+          "rule": "C4",
+          "record_id": "LR-X402-C000000024-v1"
+        },
+        {
+          "rule": "C5",
+          "record_id": "LR-X402-C000000024-v1"
+        },
+        {
+          "rule": "C6",
+          "record_id": "LR-X402-C000000024-v1"
+        },
+        {
+          "rule": "C7",
+          "record_id": "LR-X402-C000000024-v1"
+        },
+        {
+          "rule": "C9",
+          "record_id": "LR-X402-C000000024-v1"
+        }
+      ],
+      "no_intent": [
+        "LR-X402-C000000024-v1"
+      ]
+    },
+    {
+      "name": "a payment naming an intent that is not in the set",
+      "intents": [],
+      "records": [
+        {
+          "schema": "luca.record/0.7",
+          "record_id": "LR-X402-C000000025-v1",
+          "version": 1,
+          "supersedes": null,
+          "entity": "Example Co",
+          "rail": "x402",
+          "direction": "outflow",
+          "source": {
+            "id": "0xc000000000000000000000000000000000000000000000000000000000000025"
+          },
+          "state": "cleared",
+          "amount_minor": 100000,
+          "currency": "USDC",
+          "occurred_at": "2026-10-22T10:00:00Z",
+          "settled_on": "2026-10-22",
+          "counterparty_ref": {
+            "type": "organization",
+            "identifier": {
+              "scheme": "wallet",
+              "value": "0xabc0000000000000000000000000000000000001"
+            }
+          },
+          "intent": {
+            "intent_id": "int_consent_000000000001",
+            "payload_sha256": "e8d0cfe52b5ad2e324baf44c1ca747ef91a130eb62cb725bd56ce7112dbd98f0"
+          },
+          "consent": null
+        }
+      ],
+      "violations": [],
+      "misstated": [],
+      "unverified": [
+        {
+          "rule": "C1",
+          "record_id": "LR-X402-C000000025-v1"
+        },
+        {
+          "rule": "C2",
+          "record_id": "LR-X402-C000000025-v1"
+        },
+        {
+          "rule": "C3",
+          "record_id": "LR-X402-C000000025-v1"
+        },
+        {
+          "rule": "C4",
+          "record_id": "LR-X402-C000000025-v1"
+        },
+        {
+          "rule": "C5",
+          "record_id": "LR-X402-C000000025-v1"
+        },
+        {
+          "rule": "C6",
+          "record_id": "LR-X402-C000000025-v1"
+        },
+        {
+          "rule": "C7",
+          "record_id": "LR-X402-C000000025-v1"
+        },
+        {
+          "rule": "C9",
+          "record_id": "LR-X402-C000000025-v1"
+        }
+      ],
+      "no_intent": [
+        "LR-X402-C000000025-v1"
+      ]
+    },
+    {
+      "name": "a payment received, with no intent",
+      "intents": [
+        {
+          "schema": "luca.intent/0.1",
+          "intent_id": "int_consent_000000000001",
+          "purpose": "Market data for the pricing model",
+          "max_amount_minor": 300000,
+          "currency": "USDC",
+          "declared_at": "2026-10-21T17:00:00Z",
+          "expires_at": "2026-10-24T17:00:00Z",
+          "payee": {
+            "scheme": "wallet",
+            "value": "0xAbC0000000000000000000000000000000000001"
+          },
+          "mandate": {
+            "id": "mdt_research",
+            "valid_from": "2026-10-01T00:00:00Z",
+            "valid_until": "2026-10-31T23:59:59Z"
+          }
+        }
+      ],
+      "records": [
+        {
+          "schema": "luca.record/0.7",
+          "record_id": "LR-X402-C000000026-v1",
+          "version": 1,
+          "supersedes": null,
+          "entity": "Example Co",
+          "rail": "x402",
+          "direction": "inflow",
+          "source": {
+            "id": "0xc000000000000000000000000000000000000000000000000000000000000026"
+          },
+          "state": "cleared",
+          "amount_minor": 100000,
+          "currency": "USDC",
+          "occurred_at": "2026-10-22T10:00:00Z",
+          "settled_on": "2026-10-22",
+          "counterparty_ref": {
+            "type": "organization",
+            "identifier": {
+              "scheme": "wallet",
+              "value": "0xabc0000000000000000000000000000000000001"
+            }
+          },
+          "intent": null,
+          "consent": null
+        }
+      ],
+      "violations": [],
+      "misstated": [],
+      "unverified": [],
+      "no_intent": []
     }
   ],
   "period_rules": {

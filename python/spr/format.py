@@ -448,12 +448,36 @@ def _payment_rules(p, ip, withdrawals):
     return broken, unverified
 
 
+RULES_NEEDING_AN_INTENT = ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C9"]
+
+
+def consent_summary(consent: Optional[dict], strict: bool = False) -> str:
+    """The last line a checker prints about consent, whatever its exit code."""
+    consent = consent or {}
+    violations, unverified, no_intent = consent.get("violations") or [], consent.get("unverified") or [], consent.get("no_intent") or []
+    def plural(n, one, many):
+        return f"{n} {one if n == 1 else many}"
+    if not violations and not unverified:
+        return "Consent rules (RFC 0002, proposed): every payment kept them"
+    bare = set(no_intent)
+    parts = []
+    if violations:
+        parts.append(plural(len(violations), "rule broken", "rules broken"))
+    if no_intent:
+        parts.append(plural(len(no_intent), "outflow with no intent", "outflows with no intent"))
+    other = len([x for x in unverified if x.get("record_id") not in bare])
+    if other:
+        parts.append(plural(other, "rule unsettled", "rules unsettled"))
+    return "Consent rules (RFC 0002, proposed): " + ", ".join(parts) + (
+        ". Add --consent to exit with 3 when a rule is broken" if violations and not strict else "")
+
+
 def check_consent(intents: Optional[list] = None, withdrawals: Optional[list] = None, records: Optional[list] = None) -> dict:
     """The consent rules over sealed payloads: intents, withdrawals of intents and records (every version).
     violations: payments (or intents) that break a rule; misstated: records that claim more than their facts show
     (M1, B1); unverified: rules the facts in the set cannot settle. ok when there are no violations and no misstatements."""
     intents, withdrawals, records = intents or [], withdrawals or [], records or []
-    violations, misstated, unverified = [], [], []
+    violations, misstated, unverified, no_intent = [], [], [], []
     def named(x):
         return {**x, "name": CONSENT_RULES[x["rule"]]["name"]}
     by_id = {}
@@ -498,6 +522,13 @@ def check_consent(intents: Optional[list] = None, withdrawals: Optional[list] = 
     totals, nonces, invoices = {}, {}, {}
     for p in cur:
         ip = intent_of(p) if (p.get("intent") or {}).get("intent_id") else None
+        # An outflow with nothing declared before it: every rule that needs an intent is unsettled, and the payment is
+        # counted on its own so the report never reads clean.
+        if not ip:
+            iid = (p.get("intent") or {}).get("intent_id")
+            why = f"its intent {iid} is not in the set" if iid else "no intent was declared for this payment"
+            no_intent.append(p["record_id"])
+            unverified += [named({"rule": r, "record_id": p["record_id"], "detail": why}) for r in RULES_NEEDING_AN_INTENT]
         if ip:
             broken, u = _payment_rules(p, ip, withdrawals_of(ip))
             violations += [named({**x, "record_id": p["record_id"]}) for x in broken]
@@ -527,7 +558,7 @@ def check_consent(intents: Optional[list] = None, withdrawals: Optional[list] = 
                 violations.append(named({"rule": "C8", "record_id": p["record_id"], "detail": f"invoice {inv} was already paid by {first[1]}"}))
             elif not first:
                 invoices[k] = (_payment_of(p), p["record_id"])
-    return {"ok": not violations and not misstated, "violations": violations, "misstated": misstated, "unverified": unverified}
+    return {"ok": not violations and not misstated, "violations": violations, "misstated": misstated, "unverified": unverified, "no_intent": no_intent}
 
 
 # ---- 8.2 period statements (RFC 0003) --------------------------------------------------------------------
@@ -868,7 +899,7 @@ def verify_package(read: Callable[[str], Optional[bytes]], expected_keys: Option
     failed = sum(1 for r in results if not r["ok"])
     return {"kind": kind, "ok": failed == 0, "trust": trust, "signers": signers, "expected_keys": expected, "buyer_signers": buyer_signers,
             "passed": len(results) - failed, "failed": failed, "results": results,
-            "consent": {"ok": not consent["violations"], "violations": consent["violations"], "unverified": consent["unverified"]}}
+            "consent": {"ok": not consent["violations"], "violations": consent["violations"], "unverified": consent["unverified"], "no_intent": consent["no_intent"]}}
 
 
 # ---- the vectors -----------------------------------------------------------------------------------------
@@ -937,6 +968,8 @@ def run_vectors(v: dict) -> dict:
         same(f"consent: {c['name']}: rules broken", ids(got["violations"]), ids(c["violations"]))
         same(f"consent: {c['name']}: claims beyond the facts", ids(got["misstated"]), ids(c["misstated"]))
         same(f"consent: {c['name']}: rules the facts cannot settle", ids(got["unverified"]), ids(c["unverified"]))
+        if "no_intent" in c:
+            same(f"consent: {c['name']}: outflows with no intent", " ".join(sorted(got["no_intent"])), " ".join(sorted(c["no_intent"])))
     for c in v.get("period_cases", []):
         got = check_period(c["period"], c["records"])
         same(f"period: {c['name']}", " ".join(sorted(x["rule"] for x in got["problems"])), " ".join(sorted(c["problems"])))

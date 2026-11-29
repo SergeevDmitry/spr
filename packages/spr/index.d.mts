@@ -48,8 +48,8 @@ export declare function checkIntent(payload: unknown): CoreCheck;
 export type ConsentRuleId = "C1" | "C2" | "C3" | "C4" | "C5" | "C6" | "C7" | "C8" | "C9" | "I1" | "B1" | "M1";
 export interface RuleFinding { rule: string; name: string; record_id?: string; intent_id?: string; detail: string }
 export interface PackageCheck { kind: "book" | "package"; ok: boolean; trust: "expected-key" | "untrusted" | "consistency-only"; signers: string[]; expected_keys: string[]; passed: number; failed: number; results: { what: string; ok: boolean; detail: string }[];
-  /** RFC 0002 (proposed): payments that break a consent rule, and rules the facts in the package cannot settle. */
-  consent: { ok: boolean; violations: RuleFinding[]; unverified: RuleFinding[] } }
+  /** RFC 0002 (proposed): payments that break a consent rule, rules the facts in the package cannot settle, and outflows with no intent. */
+  consent: { ok: boolean; violations: RuleFinding[]; unverified: RuleFinding[]; no_intent: string[] } }
 export declare const KEY_ROTATION_SCHEMA: "luca.key-rotation/0.1";
 export declare function checkKeyHandover(row: any, keys: Map<string, any> | Record<string, any>): { ok: boolean; detail: string };
 export declare const PACKAGE_FILES: string[];
@@ -62,7 +62,11 @@ export declare const CONSENT_SKEW_SECONDS: 120;
 export declare const CONSENT_RULES: Record<ConsentRuleId, { name: string; text: string }>;
 export declare function payeeKey(v: string | { scheme?: string | null; value: string } | null | undefined): string | null;
 export declare function currentVersions<T extends { record_id: string; supersedes?: string | null }>(payloads: T[]): T[];
-export declare function checkConsent(set: { intents?: any[]; withdrawals?: any[]; records?: any[] }): { ok: boolean; violations: RuleFinding[]; misstated: RuleFinding[]; unverified: RuleFinding[] };
+export declare function checkConsent(set: { intents?: any[]; withdrawals?: any[]; records?: any[] }): { ok: boolean; violations: RuleFinding[]; misstated: RuleFinding[]; unverified: RuleFinding[]; no_intent: string[] };
+/** The rules an outflow with no intent leaves unsettled. */
+export declare const RULES_NEEDING_AN_INTENT: ConsentRuleId[];
+/** The last line a checker prints about consent, whatever its exit code. */
+export declare function consentSummary(consent: { violations?: RuleFinding[]; unverified?: RuleFinding[]; no_intent?: string[] }, strict?: boolean): string;
 
 // ---- RFC 0003 (proposed): period statements ----
 export interface PeriodStatement { schema: "luca.period/0.1"; entity: string; from: string; to: string; time_zone: string; closed_at: string; version: number; supersedes: string | null;

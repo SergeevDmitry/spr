@@ -16,6 +16,7 @@ import re
 import sys
 
 from . import run_vectors, verify_folder
+from .format import RULES_NEEDING_AN_INTENT, consent_summary
 
 args = sys.argv[1:]
 as_json = "--json" in args
@@ -68,12 +69,17 @@ else:
     print(f"\n{out['passed']} passed, {out['failed']} failed{tail}")
     consent = out.get("consent")
     if consent:
+        # Listed, and counted on the last line, whatever the exit code.
+        bare = set(consent.get("no_intent") or [])
         if consent["violations"] or consent["unverified"]:
             print("\n  Consent rules (RFC 0002, proposed)")
         for x in consent["violations"]:
             print(f"  BREAKS     rule {x['rule']} ({x['name']}): {x.get('record_id') or 'intent ' + str(x.get('intent_id'))}\n        {x['detail']}")
+        for rid in consent.get("no_intent") or []:
+            why = next((x["detail"] for x in consent["unverified"] if x.get("record_id") == rid), "")
+            print(f"  NO INTENT  {rid}: rules {', '.join(RULES_NEEDING_AN_INTENT)} unsettled\n        {why}")
         for x in consent["unverified"]:
-            print(f"  UNSETTLED  rule {x['rule']} ({x['name']}): {x['record_id']}\n        {x['detail']}")
-        n = len(consent["violations"])
-        print(f"{n} payment rule{'' if n == 1 else 's'} broken" if n else "Every payment kept its consent rules")
+            if x.get("record_id") not in bare:
+                print(f"  UNSETTLED  rule {x['rule']} ({x['name']}): {x['record_id']}\n        {x['detail']}")
+        print(consent_summary(consent, "--consent" in args))
 sys.exit(1 if out["failed"] else 3 if "--consent" in args and (out.get("consent") or {}).get("violations") else 0)

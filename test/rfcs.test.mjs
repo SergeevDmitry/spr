@@ -43,15 +43,23 @@ test("a package whose payments break consent rules is intact, and the checker na
     // pays the same invoice again (C8).
     book.seal({ rail: "x402", source_id: "0xaa02", amount_minor: 20000, currency: "USDC", intent_id: i.intent_id, invoice_ref: "INV-7",
       counterparty_id: "wallet:0xabc0000000000000000000000000000000000001" });
+    // A third payment with nothing declared before it: never silent.
+    now.set("2026-11-02T10:07:00Z");
+    book.seal({ rail: "x402", source_id: "0xaa03", amount_minor: 5000, currency: "USDC", counterparty_id: "wallet:0xbee0000000000000000000000000000000000003" });
     book.exportPackage(out, { overwrite: true });
     const v = L.verifyPackage(readDir(out), { expectedKeys: [book.keyId] });
     assert.equal(v.ok, true, v.results.filter((r) => !r.ok).map((r) => `${r.what}: ${r.detail}`).join("\n"));
     assert.deepEqual(v.consent.violations.map((x) => x.rule).sort(), ["C7", "C8"]);
+    assert.equal(v.consent.no_intent.length, 1);
+    assert.deepEqual(v.consent.unverified.map((x) => x.rule).sort(), [...L.RULES_NEEDING_AN_INTENT].sort());
     // Listed either way; the exit code says so only when asked, since the book truthfully recorded both payments.
     const cli = spawnSync(process.execPath, [VERIFY, out, "--key", book.keyId], { encoding: "utf8" });
     assert.equal(cli.status, 0, cli.stdout);
     assert.match(cli.stdout, /rule C7 \(within_intent_total\)/);
     assert.match(cli.stdout, /rule C8 \(invoice_paid_once\)/);
+    assert.match(cli.stdout, /NO INTENT/);
+    // The count is the last line, whatever the exit code.
+    assert.match(cli.stdout.trim().split("\n").pop(), /^Consent rules \(RFC 0002, proposed\): 2 rules broken, 1 outflow with no intent\. Add --consent/);
     assert.equal(spawnSync(process.execPath, [VERIFY, out, "--key", book.keyId, "--consent"], { encoding: "utf8" }).status, 3);
   } finally { rmSync(dir, { recursive: true, force: true }); rmSync(out, { recursive: true, force: true }); }
 });

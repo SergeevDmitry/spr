@@ -2,6 +2,15 @@
 
 Versions apply to all four packages together: `@luca-network/spr`, `@luca-network/spr-sdk`, `@luca-network/spr-mcp` and `spr-sdk` for Python. The format is draft 1 throughout (`spr/draft-1`); a book written by any of these versions opens in any other.
 
+## 0.3.2 (29 November 2026)
+
+Changes to RFCs 0002 and 0003 during their comment period, after review.
+
+**Changed**
+- **An outflow with no intent is never silent (RFC 0002).** A payment made with no intent, or naming one that is not in the set, is now reported as unsettled on C1 to C7 and C9 and counted on its own (`no_intent` in `checkConsent`, `check_consent`, `verifyPackage` and `verify_package`). Before, it produced no finding, and the consent report read clean. A payment received is not counted.
+- **The count is printed either way.** The last line of `spr-verify` and `python -m spr` now counts the consent findings whatever the exit code, for example `Consent rules (RFC 0002, proposed): 1 rule broken, 2 outflows with no intent`. `--consent` still decides only whether a broken rule exits with 3.
+- Three new consent test cases in `proposed.json`. RFC 0002 gains questions 4 and 5; RFC 0003 gains question 4, on who may close a period.
+
 ## 0.3.1 (29 November 2026)
 
 **New**

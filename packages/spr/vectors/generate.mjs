@@ -182,6 +182,12 @@ const consent_cases = [
   { name: "the intent names a payee and the record names none", intents: [ci], records: [cRec(22, { counterparty_ref: undefined })], violations: [], misstated: [], unverified: [v("C5", cRec(22).record_id)] },
   { name: "a correction brings an over-cap payment inside the cap", intents: [ci],
     records: [honest(cRec(23, { amount_minor: 350000 })), { ...cRec(23), record_id: "LR-X402-C000000023-v2", version: 2, supersedes: cRec(23).record_id }], violations: [], misstated: [], unverified: [] },
+  // An outflow with nothing declared before it is never silent: every rule that needs an intent is unsettled.
+  { name: "a payment with no intent declared", intents: [ci], records: [cRec(24, { intent: null, consent: null })], violations: [], misstated: [],
+    unverified: L.RULES_NEEDING_AN_INTENT.map((r) => v(r, cRec(24).record_id)), no_intent: [cRec(24).record_id] },
+  { name: "a payment naming an intent that is not in the set", intents: [], records: [cRec(25, { consent: null })], violations: [], misstated: [],
+    unverified: L.RULES_NEEDING_AN_INTENT.map((r) => v(r, cRec(25).record_id)), no_intent: [cRec(25).record_id] },
+  { name: "a payment received, with no intent", intents: [ci], records: [cRec(26, { direction: "inflow", intent: null, consent: null })], violations: [], misstated: [], unverified: [], no_intent: [] },
 ];
 
 // Period statements (SPEC section 8.2, RFC 0003).
