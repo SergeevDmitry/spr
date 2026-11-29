@@ -16,7 +16,7 @@ This repository holds SPR, the Sealed Payment Record: the format (`SPEC.md`), it
 ```
 npm test
 node packages/spr/bin/spr-verify.mjs --vectors
-cd python && python -m unittest discover -s tests
+cd python && pip install "cryptography>=44" tzdata && python -m unittest discover -s tests
 ```
 
 Every snippet in documentation must run against the current version. Write in American English. Sign off each commit (`git commit -s`).

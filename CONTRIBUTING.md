@@ -29,6 +29,6 @@ By contributing you agree that your contribution is licensed under the Apache Li
 
 ## Before you open a pull request
 
-- `npm test` passes, and the Python tests in `python/` pass.
+- `npm test` passes, and the Python tests in `python/` pass (install `cryptography` and `tzdata` first: `pip install "cryptography>=44" tzdata`).
 - `spr-verify --vectors` passes.
 - New behavior is described in `SPEC.md` if it changes the format, and in the changelog.
