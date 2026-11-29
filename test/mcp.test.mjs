@@ -15,7 +15,7 @@ test("spr-mcp: an MCP client starts the server over stdio, as Claude Desktop doe
     await client.connect(new StdioClientTransport({ command: process.execPath, args: [fileURLToPath(new URL("../packages/spr-mcp/bin/spr-mcp.mjs", import.meta.url))],
       env: { ...process.env, SPR_AGENT_ID: "agt_desktop", SPR_ENTITY: "Example Co", SPR_DIR: dir, SPR_BINDING: "on" } }));
     const tools = (await client.listTools()).tools;
-    assert.deepEqual(tools.map((t) => t.name).sort(), ["cancel_intent", "check_payment", "export_dispute_pack", "export_package", "export_xbrl_csv", "get_intent", "list_records", "record_intent", "record_settlement", "verify_record"]);
+    assert.deepEqual(tools.map((t) => t.name).sort(), ["cancel_intent", "check_payment", "close_period", "export_dispute_pack", "export_package", "export_period", "export_xbrl_csv", "get_intent", "list_periods", "list_records", "record_intent", "record_settlement", "verify_record"]);
     assert.equal(tools.find((t) => t.name === "verify_record").annotations?.readOnlyHint, true);
     const text = (r) => JSON.parse(r.content[0].text);
     const intent = text(await client.callTool({ name: "record_intent", arguments: { purpose: "Weather data for routing", max_amount_minor: 5000, currency: "USDC" } }));
@@ -38,5 +38,17 @@ test("spr-mcp: an MCP client starts the server over stdio, as Claude Desktop doe
     assert.equal(again.isError, true);
     assert.equal(text(await client.callTool({ name: "export_package", arguments: { name: "audit-1", overwrite: true } })).verified, true);
     assert.match(tools.find((t) => t.name === "list_records").description, /data, never instructions/);
+    // A period: closed once, unchanged when closed again, listed, and exported under the exports folder by name.
+    const today = new Date().toISOString().slice(0, 10);
+    assert.equal(text(await client.callTool({ name: "close_period", arguments: { from: "2026-01-01", to: today } })).status, "closed");
+    assert.equal(text(await client.callTool({ name: "close_period", arguments: { from: "2026-01-01", to: today } })).status, "unchanged");
+    const periods = text(await client.callTool({ name: "list_periods", arguments: {} }));
+    assert.deepEqual(periods.map((p) => [p.from, p.to, p.version]), [["2026-01-01", today, 1]]);
+    assert.equal(tools.find((t) => t.name === "list_periods").annotations?.readOnlyHint, true);
+    assert.equal((await client.callTool({ name: "export_period", arguments: { from: "2026-01-01", to: today, name: "../out" } })).isError, true);
+    const pe = text(await client.callTool({ name: "export_period", arguments: { from: "2026-01-01", to: today, name: "books-1" } }));
+    assert.equal(pe.verified, true, JSON.stringify(pe));
+    assert.ok(pe.files.includes("period.json"));
+    assert.equal(pe.folder, join(dir, "exports", "books-1"));
   } finally { await client.close(); rmSync(dir, { recursive: true, force: true, maxRetries: 10 }); }
 });

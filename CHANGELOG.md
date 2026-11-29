@@ -2,6 +2,14 @@
 
 Versions apply to all four packages together: `@luca-network/spr`, `@luca-network/spr-sdk`, `@luca-network/spr-mcp` and `spr-sdk` for Python. The format is draft 1 throughout (`spr/draft-1`); a book written by any of these versions opens in any other.
 
+## 0.3.1 (29 November 2026)
+
+**New**
+- **Period tools in the MCP server.** `list_periods`, `close_period` and `export_period` give an MCP client the period statements of RFC 0003: list the closed periods, seal a statement for the next one, and export one period with its statement under a sealed manifest. Exports go under the export folder by name, as other exports do.
+
+**Documentation**
+- Running the Python tests from the repository needs `cryptography` and, on Windows, `tzdata` installed first. `pip install spr-sdk` installs both.
+
 ## 0.3.0 (29 November 2026)
 
 Two proposals open for comment, implemented so they can be reviewed against real books. The format is still draft 1, and every book written by an earlier version opens unchanged. The version is 0.3.0 because a package may now hold two new files (`period.json`, `periods.jsonl`), which checkers before 0.3.0 refuse. A book that doesn't use them exports exactly as before.
