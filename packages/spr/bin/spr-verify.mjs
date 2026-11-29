@@ -3,14 +3,20 @@
 // key it names, the core fields, version chains, each record's intent, the intent nonce where a record says the
 // payment was bound, and every key handover.
 //
-//   spr-verify <package folder> [--key <public key file or key ID>]... [--buyer-key <public key file or key ID>]... [--json]
+//   spr-verify <package folder> [--key <public key file or key ID>]... [--buyer-key <public key file or key ID>]... [--consent] [--json]
 //   spr-verify --vectors        checks this library against vectors/vectors.json
+//   spr-verify --vectors --proposed   against vectors/proposed.json: the vectors of RFCs still open for comment
 //
 // Without --key the result shows the package is consistent with the keys it carries: anyone can make a consistent
 // package with a key of their own. With the company's public key (from the company, not from the package), every
 // seal must be by that key or a key it handed over to.
 //
-// Exit code 0 when every check passes, 1 otherwise, 2 when the command is wrong.
+// The consent rules (RFC 0002) are worked out from the sealed intents, withdrawals and records, and every payment that
+// breaks one is listed by rule ID. A record that claims more than its facts show fails the package.
+//
+// Exit code 0 when every check passes, 1 when a check fails, 2 when the command is wrong. With --consent, also 3 when
+// the package is intact but a payment breaks a consent rule; without it, a broken rule is listed and the code stays 0,
+// since a book may truthfully record a payment made outside its intent.
 import { readFileSync, existsSync, lstatSync, realpathSync } from "node:fs";
 import { join, dirname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,7 +26,8 @@ import { runVectors } from "../vectors/run.mjs";
 const args = process.argv.slice(2);
 const asJson = args.includes("--json");
 if (args.includes("--vectors")) {
-  const out = runVectors(JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../vectors/vectors.json"), "utf8")));
+  const file = args.includes("--proposed") ? "proposed.json" : "vectors.json";
+  const out = runVectors(JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), `../vectors/${file}`), "utf8")));
   if (asJson) console.log(JSON.stringify(out, null, 2));
   else { for (const r of out.results) console.log(`  ${r.ok ? "PASS" : "FAIL"}  ${r.what}${r.ok || !r.detail ? "" : `\n        ${r.detail}`}`); console.log(`\n${out.passed} passed, ${out.failed} failed`); }
   process.exit(out.failed ? 1 : 0);
@@ -35,7 +42,7 @@ for (let i = 0; i < args.length; i++) {
   else if (!args[i].startsWith("--")) rest.push(args[i]);
 }
 const dir = rest[0];
-if (!dir) { console.error("usage: spr-verify <package folder> [--key <public key file or key ID>]... [--buyer-key <public key file or key ID>]... [--json] | --vectors"); process.exit(2); }
+if (!dir) { console.error("usage: spr-verify <package folder> [--key <public key file or key ID>]... [--buyer-key <public key file or key ID>]... [--consent] [--json] | --vectors"); process.exit(2); }
 const load = (ks) => ks.map((k) => /^ed25519:[0-9a-f]{16}$/.test(k) ? k : readFileSync(k, "utf8"));
 const expectedKeys = load(keys), buyerKeys = load(buyers);
 
@@ -60,5 +67,12 @@ else {
     : out.trust === "expected-key" ? "verified against the company key you gave"
     : "consistency only: these checks use the keys inside the package; pass --key with the company's public key to check whose it is";
   console.log(`\n${out.passed} passed, ${out.failed} failed · ${tail}`);
+  const { violations, unverified } = out.consent;
+  if (violations.length || unverified.length) {
+    console.log("\n  Consent rules (RFC 0002, proposed)");
+    for (const x of violations) console.log(`  BREAKS     rule ${x.rule} (${x.name}): ${x.record_id ?? `intent ${x.intent_id}`}\n        ${x.detail}`);
+    for (const x of unverified) console.log(`  UNSETTLED  rule ${x.rule} (${x.name}): ${x.record_id}\n        ${x.detail}`);
+  }
+  console.log(violations.length ? `${violations.length} payment rule${violations.length === 1 ? "" : "s"} broken` : "Every payment kept its consent rules");
 }
-process.exit(out.failed ? 1 : 0);
+process.exit(out.failed ? 1 : args.includes("--consent") && out.consent.violations.length ? 3 : 0);

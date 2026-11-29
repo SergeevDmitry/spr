@@ -20,4 +20,5 @@ jobs:
         working-directory: python
       - run: npm ci
       - run: node packages/spr/bin/spr-verify.mjs --vectors
+      - run: node packages/spr/bin/spr-verify.mjs --vectors --proposed
       - run: npm test

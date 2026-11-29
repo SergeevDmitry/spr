@@ -255,11 +255,244 @@ export function checkKeyHandover(row, keys) {
   return { ok: v.ok, detail: v.ok ? "" : !v.hash_matches ? "the handover is not the one sealed" : "the earlier key's signature does not verify" };
 }
 
+// ---- 5.1 consent rules a checker works out for itself (RFC 0002) ---------------------------------------
+// A record says whether its payment kept to its intent (consent.within_consent and consent.checks). A checker does
+// not take the record's word for it: from the sealed intents, withdrawals and records it works out each rule below,
+// reports every payment that breaks one, and fails any record that claims a rule was kept when it was not.
+export const CONSENT_SKEW_SECONDS = 120;
+export const CONSENT_RULES = {
+  C1: { name: "declared_before_payment", text: "the payment was made after its intent was declared (allowing 120 seconds of clock difference)" },
+  C2: { name: "before_intent_expiry", text: "the payment was made before its intent expired" },
+  C3: { name: "not_withdrawn", text: "the payment was made before any sealed withdrawal of its intent" },
+  C4: { name: "within_intent_cap", text: "the payment is in the cap's currency and no more than the cap" },
+  C5: { name: "payee_matches_intent", text: "where the intent names a payee, the payment went to that payee" },
+  C6: { name: "nonce_used_once", text: "an intent nonce binds one payment only; a second payment bound to the same nonce is a replay" },
+  C7: { name: "within_intent_total", text: "all the payments made under one intent add up to no more than its cap" },
+  C8: { name: "invoice_paid_once", text: "one invoice from one payee is paid by one payment only" },
+  C9: { name: "within_mandate_period", text: "where the intent names its mandate's dates, the payment was made inside them" },
+  I1: { name: "intent_id_unique", text: "one intent ID is sealed with one content only" },
+  B1: { name: "bound_only_with_the_intent_nonce", text: "a record says bound exactly when the nonce the rail recorded is the intent nonce" },
+  M1: { name: "claims_match_the_facts", text: "a record that says a rule was kept, or that the payment was within consent, is right" },
+};
+// The checks a producer seals in consent.checks, and the rule each one claims.
+const CLAIMED = { declared_before_payment: "C1", before_intent_expiry: "C2", not_withdrawn: "C3", within_intent_cap: "C4" };
+
+// One payee, however it is written: "wallet:0xAbC" and "wallet:0xabc" are the same address, and domains and email
+// addresses do not depend on case. Other schemes are compared as written. Accepts "scheme:value" or { scheme, value }.
+export function payeeKey(v) {
+  if (v === undefined || v === null || v === "") return null;
+  let scheme = null, value;
+  if (typeof v === "object") { if (!v.value) return null; scheme = v.scheme ? String(v.scheme) : null; value = String(v.value); }
+  else { const s = String(v), i = s.indexOf(":"); if (i > 0) { scheme = s.slice(0, i); value = s.slice(i + 1); } else value = s; }
+  const sc = (scheme ?? "").toLowerCase();
+  const val = ["wallet", "domain", "email"].includes(sc) || /^0x[0-9a-f]+$/i.test(value) ? value.trim().toLowerCase() : value.trim();
+  return sc ? `${sc}:${val}` : val;
+}
+
+const paymentOf = (p) => `${p?.entity}|${p?.rail}|${p?.source?.id}`;
+const timeOf = (s) => (typeof s === "string" && INSTANT.test(s) ? Date.parse(s) : NaN);
+// The versions no other version in the set replaces.
+export function currentVersions(payloads) {
+  const replaced = new Set(payloads.map((p) => p?.supersedes).filter(Boolean));
+  return payloads.filter((p) => p && !replaced.has(p.record_id));
+}
+
+// The per-payment rules (C1 to C5, C9) for one record against its intent. Returns { broken, unverified }, each a list
+// of { rule, detail }.
+function paymentRules(p, ip, withdrawals) {
+  const broken = [], unverified = [];
+  const t = timeOf(p.occurred_at);
+  const rule = (id, ok, detail) => { if (!ok) broken.push({ rule: id, detail }); };
+  if (Number.isNaN(t)) for (const id of ["C1", "C2", "C3", "C9"]) unverified.push({ rule: id, detail: "the record gives no time for the payment" });
+  else {
+    rule("C1", t + CONSENT_SKEW_SECONDS * 1000 >= Date.parse(ip.declared_at), `intent declared ${ip.declared_at}; paid ${p.occurred_at}`);
+    rule("C2", t <= Date.parse(ip.expires_at), `intent expired ${ip.expires_at}; paid ${p.occurred_at}`);
+    const w = withdrawals.map((x) => Date.parse(x.cancelled_at)).filter((x) => !Number.isNaN(x)).sort((a, b) => a - b)[0];
+    if (w !== undefined) rule("C3", t < w, `intent withdrawn ${new Date(w).toISOString()}; paid ${p.occurred_at}`);
+    const m = ip.mandate;
+    if (m && (m.valid_from || m.valid_until))
+      rule("C9", (!m.valid_from || t >= Date.parse(m.valid_from)) && (!m.valid_until || t <= Date.parse(m.valid_until)),
+        `mandate valid ${m.valid_from ?? "any time"} to ${m.valid_until ?? "no end"}; paid ${p.occurred_at}`);
+  }
+  if (ip.max_amount_minor !== null && ip.max_amount_minor !== undefined) {
+    const comparable = !ip.currency || ip.currency === p.currency;
+    rule("C4", comparable && Math.abs(p.amount_minor) <= ip.max_amount_minor,
+      comparable ? `cap ${ip.max_amount_minor}; paid ${Math.abs(p.amount_minor)} (${p.currency} minor units)` : `paid in ${p.currency}; the cap is in ${ip.currency}`);
+  }
+  if (ip.payee) {
+    const want = payeeKey(ip.payee), got = payeeKey(p.counterparty_ref?.identifier ?? null);
+    if (got === null) unverified.push({ rule: "C5", detail: `the intent names ${want}; the record names no payee` });
+    else rule("C5", got === want, `the intent names ${want}; paid ${got}`);
+  }
+  return { broken, unverified };
+}
+
+// The consent rules over a set of sealed payloads: intents, withdrawals of intents and records (every version).
+// Returns ok when no payment breaks a rule and no record claims more than the facts show.
+//   violations: [{ rule, name, record_id | intent_id, detail }]   a payment (or intent) that breaks a rule
+//   misstated:  [{ rule, name, record_id, detail }]               a record that claims more than its facts show (M1, B1)
+//   unverified: [{ rule, name, record_id, detail }]               a rule the facts in the set cannot settle
+export function checkConsent({ intents = [], withdrawals = [], records = [] } = {}) {
+  const violations = [], misstated = [], unverified = [];
+  const named = (x) => ({ ...x, name: CONSENT_RULES[x.rule].name });
+  // I1: one intent ID, one content.
+  const byId = new Map();
+  for (const ip of intents) {
+    const h = payloadSha256(ip), seen = byId.get(ip?.intent_id);
+    if (seen && seen !== h) violations.push(named({ rule: "I1", intent_id: ip.intent_id, detail: `intent ${ip.intent_id} is sealed with two different contents` }));
+    if (!seen) byId.set(ip?.intent_id, h);
+  }
+  const byHash = new Map(intents.map((ip) => [payloadSha256(ip), ip]));
+  const intentOf = (p) => (p.intent?.payload_sha256 && byHash.get(p.intent.payload_sha256)) || null;
+  const withdrawalsOf = (ip) => {
+    const h = payloadSha256(ip);
+    return withdrawals.filter((w) => w && (w.intent_payload_sha256 ? w.intent_payload_sha256 === h : w.intent_id === ip.intent_id));
+  };
+  // Every version: its own claims (M1) and its binding (B1).
+  for (const p of records) {
+    if (!p?.intent?.intent_id) continue;
+    const ip = intentOf(p);
+    if (!ip) continue; // a record whose intent is missing fails the package check itself
+    const b = p.consent?.binding;
+    if (b?.nonce) {
+      const expected = intentNonce(payloadSha256(ip), Number.isInteger(b.seq) ? b.seq : 0);
+      if ((b.status === "bound") !== (String(b.nonce).toLowerCase() === expected))
+        misstated.push(named({ rule: "B1", record_id: p.record_id, detail: `says ${b.status} with nonce ${b.nonce}; the intent nonce is ${expected}` }));
+    }
+    if (p.direction !== "outflow" || !p.consent) continue;
+    const { broken } = paymentRules(p, ip, withdrawalsOf(ip));
+    const brokenIds = new Set(broken.map((x) => x.rule));
+    for (const c of p.consent.checks ?? []) {
+      const id = CLAIMED[c?.check];
+      if (id && c.ok === true && brokenIds.has(id))
+        misstated.push(named({ rule: "M1", record_id: p.record_id, detail: `claims ${c.check} (${id}) was kept; ${broken.find((x) => x.rule === id).detail}` }));
+    }
+    const hard = broken.filter((x) => Object.values(CLAIMED).includes(x.rule));
+    if (p.consent.within_consent === true && hard.length)
+      misstated.push(named({ rule: "M1", record_id: p.record_id, detail: `claims the payment was within consent; it breaks ${hard.map((x) => x.rule).join(", ")}` }));
+  }
+  // The current version of each payment: the rules themselves.
+  const cur = currentVersions(records).filter((p) => p.direction === "outflow");
+  const order = (a, b) => (timeOf(a.occurred_at) || 0) - (timeOf(b.occurred_at) || 0) || (a.record_id < b.record_id ? -1 : a.record_id > b.record_id ? 1 : 0);
+  cur.sort(order);
+  const totals = new Map(), nonces = new Map(), invoices = new Map();
+  for (const p of cur) {
+    const ip = p.intent?.intent_id ? intentOf(p) : null;
+    if (ip) {
+      const { broken, unverified: u } = paymentRules(p, ip, withdrawalsOf(ip));
+      for (const x of broken) violations.push(named({ ...x, record_id: p.record_id }));
+      for (const x of u) unverified.push(named({ ...x, record_id: p.record_id }));
+      // C7: the running total under the intent.
+      if (ip.max_amount_minor !== null && ip.max_amount_minor !== undefined && (!ip.currency || ip.currency === p.currency)) {
+        const h = payloadSha256(ip), before = totals.get(h) ?? 0, after = before + Math.abs(p.amount_minor);
+        totals.set(h, after);
+        if (before > 0 && after > ip.max_amount_minor && Math.abs(p.amount_minor) <= ip.max_amount_minor)
+          violations.push(named({ rule: "C7", record_id: p.record_id, detail: `cap ${ip.max_amount_minor}; this payment brings the total under intent ${ip.intent_id} to ${after}` }));
+      }
+    }
+    // C6: one bound nonce, one payment.
+    const b = p.consent?.binding;
+    if (b?.status === "bound" && b.nonce) {
+      const n = String(b.nonce).toLowerCase(), first = nonces.get(n);
+      if (first && first.key !== paymentOf(p)) violations.push(named({ rule: "C6", record_id: p.record_id, detail: `nonce ${n} already bound payment ${first.record_id}` }));
+      else if (!first) nonces.set(n, { key: paymentOf(p), record_id: p.record_id });
+    }
+    // C8: one invoice from one payee, one payment.
+    const inv = typeof p.payment_refs?.invoice_ref === "string" ? p.payment_refs.invoice_ref.trim() : "";
+    if (inv) {
+      const party = payeeKey(p.counterparty_ref?.identifier ?? null) ?? (p.counterparty ? `name:${p.counterparty}` : "");
+      const k = `${party}|${inv}`, first = invoices.get(k);
+      if (first && first.key !== paymentOf(p)) violations.push(named({ rule: "C8", record_id: p.record_id, detail: `invoice ${inv} was already paid by ${first.record_id}` }));
+      else if (!first) invoices.set(k, { key: paymentOf(p), record_id: p.record_id });
+    }
+  }
+  return { ok: violations.length === 0 && misstated.length === 0, violations, misstated, unverified };
+}
+
+// ---- 8.2 period statements (RFC 0003) --------------------------------------------------------------------
+// A sealed statement of every record dated in an accounting period: how many there are, the Merkle root over them and
+// the totals, chained to the statement of the period before. With it, a verifier can tell a record is missing, or was
+// added after the period closed, instead of taking "all the records" on trust.
+export const PERIOD_SCHEMA = "luca.period/0.1";
+export const PERIOD_RULES = {
+  P1: { name: "period_sealed", text: "the period statement is sealed with the company's key" },
+  P2: { name: "period_fields", text: "the statement has its core fields, and the period ends on or after the day it starts" },
+  P3: { name: "period_records_complete", text: "the records dated in the period are exactly the ones the statement counts: the same number and the same Merkle root" },
+  P4: { name: "period_totals", text: "the totals are the sum of the current version of each payment dated in the period" },
+  P5: { name: "period_chain", text: "a statement names the statement of the period before by its payload hash" },
+  P6: { name: "period_contiguous", text: "each period starts the day after the one before ends: no gap and no overlap" },
+};
+const nextDay = (d) => new Date(Date.parse(`${d}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+export const recordsInPeriod = (payloads, from, to) => payloads.filter((p) => typeof p?.settled_on === "string" && p.settled_on >= from && p.settled_on <= to);
+
+// The totals of a period: the current version of each payment, by currency and direction, sorted.
+export function periodTotals(payloads) {
+  const t = new Map();
+  for (const p of currentVersions(payloads)) {
+    const k = `${p.currency}|${p.direction}`, x = t.get(k) ?? { currency: p.currency, direction: p.direction, amount_minor: 0, payments: 0 };
+    x.amount_minor += p.amount_minor; x.payments += 1; t.set(k, x);
+  }
+  return [...t.values()].sort((a, b) => (a.currency + a.direction < b.currency + b.direction ? -1 : 1));
+}
+const recordsRootOf = (payloads) => recordsRoot(payloads.map((p) => ({ id: p.record_id, payload_sha256: payloadSha256(p) })));
+
+// The statement for a period, from every record payload of the book (those dated outside the period are left out).
+// previous is the payload of the statement before, or null for the first.
+export function buildPeriod({ entity, from, to, timeZone = "UTC", records, previous = null, closedAt, producer = null, supersedes = null }) {
+  const inside = recordsInPeriod(records, from, to);
+  return {
+    schema: PERIOD_SCHEMA, entity, from, to, time_zone: timeZone, closed_at: closedAt,
+    version: supersedes ? supersedes.version + 1 : 1, supersedes: supersedes ? payloadSha256(supersedes) : null,
+    records: { count: inside.length, root: recordsRootOf(inside) },
+    totals: periodTotals(inside),
+    previous: previous ? { sha256: payloadSha256(previous), to: previous.to } : null,
+    producer,
+  };
+}
+
+// Checks one statement against the records at hand (every record payload a verifier has; the ones dated in the
+// period are compared). Returns { ok, problems: [{ rule, name, detail }] }.
+export function checkPeriod(period, records = []) {
+  const problems = [];
+  const fail = (rule, detail) => problems.push({ rule, name: PERIOD_RULES[rule].name, detail });
+  const p = period ?? {};
+  const fieldsOk = p.schema === PERIOD_SCHEMA && isStr(p.entity) && DATE.test(p.from ?? "") && DATE.test(p.to ?? "") && p.from <= p.to
+    && typeof p.closed_at === "string" && INSTANT.test(p.closed_at) && isInt(p.records?.count) && /^[0-9a-f]{64}$/.test(p.records?.root ?? "")
+    && Array.isArray(p.totals) && (p.previous === null || (/^[0-9a-f]{64}$/.test(p.previous?.sha256 ?? "") && DATE.test(p.previous?.to ?? "")));
+  if (!fieldsOk) { fail("P2", "schema, entity, from, to (from on or before to), closed_at, records.count, records.root, totals and previous are required"); return { ok: false, problems }; }
+  const inside = recordsInPeriod(records, p.from, p.to);
+  const root = recordsRootOf(inside);
+  if (inside.length !== p.records.count || root !== p.records.root)
+    fail("P3", inside.length !== p.records.count
+      ? `the statement counts ${p.records.count} records dated ${p.from} to ${p.to}; ${inside.length} are here`
+      : `the same number of records, but not the same records: root ${root}, the statement's ${p.records.root}`);
+  const totals = periodTotals(inside);
+  if (canonicalize(totals) !== canonicalize(p.totals)) fail("P4", `the records add up to ${JSON.stringify(totals)}; the statement says ${JSON.stringify(p.totals)}`);
+  return { ok: problems.length === 0, problems };
+}
+
+// Checks a run of statements for one entity (in any order): each names the one before by hash (P5), and the periods
+// follow on with no gap or overlap (P6). A statement replaced by a later version (supersedes) is left out of the run;
+// a statement may name any version of the statement before, since a later restatement does not change what was closed.
+export function checkPeriodChain(periods = []) {
+  const problems = [];
+  const fail = (rule, detail) => problems.push({ rule, name: PERIOD_RULES[rule].name, detail });
+  const replaced = new Set(periods.map((p) => p?.supersedes).filter(Boolean));
+  const run = periods.filter((p) => !replaced.has(payloadSha256(p))).sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0));
+  for (let i = 1; i < run.length; i++) {
+    const prev = run[i - 1], cur = run[i];
+    if (cur.from !== nextDay(prev.to)) fail("P6", cur.from <= prev.to ? `${cur.from} to ${cur.to} overlaps ${prev.from} to ${prev.to}` : `nothing covers ${nextDay(prev.to)} to the day before ${cur.from}`);
+    const versions = periods.filter((p) => p.from === prev.from && p.to === prev.to).map((p) => payloadSha256(p));
+    if (!versions.includes(cur.previous?.sha256)) fail("P5", `the statement for ${cur.from} to ${cur.to} does not name the statement for ${prev.from} to ${prev.to}`);
+  }
+  return { ok: problems.length === 0, problems };
+}
+
 // ---- 9. a local package ----------------------------------------------------------------------------------
 // The only files a package holds (section 8). A manifest that names anything else is refused, so a package can
 // never send a checker outside its own folder.
 export const PACKAGE_FILES = ["manifest.json", "keys.jsonl", "intents.jsonl", "cancellations.jsonl", "checks.jsonl", "records.jsonl", "labels.jsonl",
-  "buyer-intents.jsonl", "dispute.json", "summary.txt"];
+  "buyer-intents.jsonl", "dispute.json", "summary.txt", "period.json", "periods.jsonl"];
 export const DISPUTE_SCHEMA = "luca.dispute-pack/0.1";
 const isKeyId = (k) => typeof k === "string" && /^ed25519:[0-9a-f]{16}$/.test(k);
 
@@ -364,12 +597,49 @@ export function verifyPackage(read, opts = {}) {
       const b = p.consent?.binding;
       if (i && b?.nonce) {
         const expected = intentNonce(normalizeSeal(i.seal).payload_sha256, Number.isInteger(b.seq) ? b.seq : 0);
-        check(`record ${p.record_id}: bound only when the nonce is the intent's fingerprint`, (b.status === "bound") === (b.nonce.toLowerCase() === expected), `expected ${expected}`);
+        check(`record ${p.record_id}: bound only when the nonce is the intent's fingerprint (rule B1)`, (b.status === "bound") === (b.nonce.toLowerCase() === expected), `expected ${expected}`);
       }
     }
   }
   const set = checkRecordSet(records.map((r) => r.payload ?? {}));
   check("no record ID holds two different records, and no payment has two records of one version", set.ok, set.problems.join("; "));
+
+  // RFC 0002: the consent rules, worked out from the sealed intents, withdrawals and records. A record that claims more
+  // than its facts show fails the package (M1; B1 is checked above). A payment that breaks a rule is reported in
+  // consent: the package can be intact and still show a payment made outside its intent.
+  const consent = checkConsent({ intents: intents.map((i) => i.payload ?? {}), withdrawals: jsonl("cancellations.jsonl").map((w) => w.payload ?? {}),
+    records: records.map((r) => r.payload ?? {}) });
+  const claims = consent.misstated.filter((m) => m.rule === "M1");
+  for (const m of claims) check(`record ${m.record_id} claims only what its facts show (rule M1)`, false, m.detail);
+  if (!claims.length && records.some((r) => r.payload?.consent)) check("every record's consent claims match the facts (rule M1)", true);
+
+  // RFC 0003: sealed statements of accounting periods. period.json is the statement for the period this package
+  // covers, and its records must be exactly those dated in it. periods.jsonl holds the statements before it (or, in an
+  // export of a whole book, every statement, each checked against the book's records).
+  const periodBytes = get("period.json");
+  const current = periodBytes ? JSON.parse(periodBytes.toString("utf8")) : null;
+  const statements = jsonl("periods.jsonl");
+  for (const e of [...statements, ...(current ? [{ payload: current.period, seal: current.seal }] : [])]) {
+    const es = sealOk(e.payload ?? {}, e.seal);
+    check(`the statement for ${e.payload?.from} to ${e.payload?.to} is sealed (rule P1)`, es.ok, es.detail);
+  }
+  const recordPayloads = records.map((r) => r.payload ?? {});
+  const wholeBook = !current && !JSON.parse(manifestBytes?.toString("utf8") ?? "{}")?.package?.part;
+  const replacedStatements = new Set(statements.map((e) => e.payload?.supersedes).filter(Boolean));
+  const toCheck = current ? [current.period ?? {}] : wholeBook ? statements.map((e) => e.payload ?? {}).filter((p) => !replacedStatements.has(payloadSha256(p))) : [];
+  for (const pp of toCheck) {
+    const c = checkPeriod(pp, recordPayloads);
+    if (c.ok) check(`period ${pp.from} to ${pp.to}: every record dated in it is here, and only those, and the totals add up (rules P2 to P4)`, true);
+    for (const x of c.problems) check(`period ${pp.from} to ${pp.to}: rule ${x.rule}, ${x.name}`, false, x.detail);
+  }
+  const all = [...statements.map((e) => e.payload ?? {}), ...(current ? [current.period ?? {}] : [])];
+  if (all.length > 1) {
+    const ch = checkPeriodChain(all);
+    if (ch.ok) check("each period statement names the one before, with no gap or overlap (rules P5 and P6)", true);
+    for (const x of ch.problems) check(`period statements: rule ${x.rule}, ${x.name}`, false, x.detail);
+  }
+  if (current?.period?.previous && !statements.some((e) => payloadSha256(e.payload ?? {}) === current.period.previous.sha256))
+    check("the statement before this period is in periods.jsonl (rule P5)", false, `previous ${current.period.previous.sha256}`);
 
   // A merchant's records may name the buyer's own sealed intent (section 8.1). Each is sealed with the buyer's key,
   // which travels beside it, and is checked with that key alone; the buyer's keys never count as the company's.
@@ -425,5 +695,6 @@ export function verifyPackage(read, opts = {}) {
   }
   const ok = results.every((r) => r.ok);
   return { kind, ok, trust, signers: [...signers], expected_keys: expected, buyer_signers: [...buyerSigners],
-    passed: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length, results };
+    passed: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length, results,
+    consent: { ok: consent.violations.length === 0, violations: consent.violations, unverified: consent.unverified } };
 }

@@ -149,6 +149,19 @@ For a book with one intent and one payment bound to it:
 
 Change one byte of a record and the same command reports `FAIL` for that record's seal and for the file's hash in the manifest, and exits with code 1. Pointed at the book's own folder, the checkers check every seal and say to share an export instead.
 
+The checkers also work out each consent rule from the sealed intents, withdrawals and records (proposed in [RFC 0002](../../rfcs/0002-consent-rules-and-negative-vectors.md)), and list each payment that breaks one, such as `BREAKS rule C7 (within_intent_total)`. A book may truthfully record a payment made outside its intent, so the exit code stays 0 unless you add `--consent`, which makes it 3. A record that claims a rule was kept when it was not fails the package.
+
+## Close a period (proposed)
+
+When a month is closed, seal a statement of its records: how many there are, their Merkle root and the totals by currency. Each statement names the one before it, so a record left out later, or added after the close, shows up in the check ([RFC 0003](../../rfcs/0003-period-statements.md)).
+
+```js
+book.closePeriod("2026-10-01", "2026-10-31");                         // status: "closed"
+book.exportPeriod("2026-10-01", "2026-10-31", "./books-2026-10");      // the period's records, its statement and the ones before
+```
+
+Closing the same period again returns `unchanged`, or `changed` if a record dated in it was sealed after the close; pass `{ reason }` to seal a restatement. The names are provisional until the RFC is decided.
+
 ## Send the book to Luca (optional)
 
 The book works on its own. To have each payment kept as accounting (confirmed from the rail, classified to your accounts, posted to your ERP), send it to Luca's hosted service. Luca checks every seal before it stores anything.

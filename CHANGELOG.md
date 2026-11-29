@@ -2,6 +2,17 @@
 
 Versions apply to all four packages together: `@luca-network/spr`, `@luca-network/spr-sdk`, `@luca-network/spr-mcp` and `spr-sdk` for Python. The format is draft 1 throughout (`spr/draft-1`); a book written by any of these versions opens in any other.
 
+## 0.3.0 (29 November 2026)
+
+Two proposals open for comment, implemented so they can be reviewed against real books. The format is still draft 1, and every book written by an earlier version opens unchanged. The version is 0.3.0 because a package may now hold two new files (`period.json`, `periods.jsonl`), which checkers before 0.3.0 refuse. A book that doesn't use them exports exactly as before.
+
+**New**
+- **Consent rules, worked out by the checker (RFC 0002).** The checkers no longer take a record's word that its payment kept to its intent. From the sealed intents, withdrawals and records they work out each rule, named by ID: C1 declared before payment, C2 before expiry, C3 not withdrawn, C4 within the cap, C5 to the payee the intent named, C6 one nonce one payment, C7 within the intent's total, C8 one invoice one payment, C9 inside the mandate's dates, I1 one intent ID one content, B1 bound only with the intent nonce, M1 claims match the facts. A payment that breaks a rule is reported by rule ID; a record that claims a rule it broke fails the package. `checkConsent` and `check_consent`, and `consent` in the result of `verifyPackage` and `verify_package`.
+- **Consent findings.** `spr-verify` and `python -m spr` list each payment that breaks a consent rule as `BREAKS rule C4 (within_intent_cap)`. With `--consent` they also exit with 3 when the package is intact but a payment breaks a rule; without it the exit codes are as before.
+- **Period statements (RFC 0003).** `book.closePeriod(from, to)` (Python: `close_period`) seals a statement of every record dated in the period: the count, the Merkle root over them and the totals, naming the statement before. Periods close in order, with no gap. A record dated in a closed period and sealed later makes the statement out of date; closing the period again with `{ reason }` seals a restated version. `book.exportPeriod(from, to, folder)` (Python: `export_period`) writes a package for one period, which a checker confirms holds exactly the records the statement counts (rules P1 to P6).
+- **Vectors that must fail.** `packages/spr/vectors/proposed.json`: 20 consent cases breaking every rule, and 12 period cases. Run with `spr-verify --vectors --proposed` or `python -m spr --vectors --proposed`. They join `vectors.json` when the RFCs are decided.
+- **RFCs 0004 and 0005**, for comment only: matched records from both sides of a payment, and sharing a payment's evidence without its price terms.
+
 ## 0.2.0 (3 November 2026)
 
 For merchants: the buyer's authorization and the evidence for a chargeback response. The format is still draft 1, and every book written by an earlier version opens unchanged. The version is 0.2.0 because a package may now hold three new files (`buyer-intents.jsonl`, `dispute.json`, `summary.txt`), which checkers before 0.2.0 refuse. A book that doesn't use them exports exactly as before.

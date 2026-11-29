@@ -217,6 +217,8 @@ Luca's monthly audit package (`luca.audit-package/1`) is a larger package of the
 
 A package holding `buyer-intents.jsonl`, `dispute.json` or `summary.txt` needs a checker from version 0.2.0 of the reference library; earlier checkers refuse those names.
 
+**Proposed, open for comment.** RFC 0003 (`rfcs/0003-period-statements.md`) adds two files: `period.json`, a sealed statement of the records dated in an accounting period, and `periods.jsonl`, the statements before it. RFC 0002 (`rfcs/0002-consent-rules-and-negative-vectors.md`) names each consent rule and has a checker work them out from the sealed facts instead of reading a record's claim. Checkers from version 0.3.0 accept the two files and report the rules by ID. Neither is part of this draft until its RFC is decided.
+
 ### 8.1 Dispute packages
 
 A dispute package holds one payment's evidence for a merchant answering a chargeback or a payment dispute: every version of the payment's record, the intents and withdrawals they name, the buyer's sealed intents they name with the buyer's keys, the company's keys, and two more files.
@@ -249,6 +251,8 @@ A **checker** conforms when it gives the answer each vector in `packages/spr/vec
 - JWK thumbprints and label signatures, Ed25519 and P-256;
 - which records and intents have their core fields;
 - key handovers, good and bad.
+
+The vectors in `packages/spr/vectors/proposed.json` belong to RFCs still open for comment (0002 and 0003). They are not part of conformance until those RFCs are decided. Run them with `--vectors --proposed`.
 
 Run them against this library with:
 

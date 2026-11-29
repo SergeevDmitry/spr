@@ -71,5 +71,22 @@ export function runVectors(v) {
     const c = L.checkKeyHandover(k.key, new Map(k.keys.map((x) => [x.key_id, x])));
     check(`key handover: ${k.name}`, c.ok === k.ok, c.detail || "it passed");
   }
+  // Consent rules (section 5.1): the same violations, misstatements and unverified rules, by rule ID.
+  const ids = (xs) => xs.map((x) => `${x.rule}:${x.record_id ?? x.intent_id}`).sort().join(" ");
+  for (const c of v.consent_cases ?? []) {
+    const r = L.checkConsent({ intents: c.intents, withdrawals: c.withdrawals ?? [], records: c.records });
+    same(`consent: ${c.name}: rules broken`, ids(r.violations), ids(c.violations));
+    same(`consent: ${c.name}: claims beyond the facts`, ids(r.misstated), ids(c.misstated));
+    same(`consent: ${c.name}: rules the facts cannot settle`, ids(r.unverified), ids(c.unverified));
+  }
+  // Period statements (section 8.2): the same problems, by rule ID; a statement built from the records is the same.
+  for (const c of v.period_cases ?? []) {
+    const r = L.checkPeriod(c.period, c.records);
+    same(`period: ${c.name}`, r.problems.map((x) => x.rule).sort().join(" "), [...c.problems].sort().join(" "));
+  }
+  for (const c of v.period_chains ?? []) {
+    const r = L.checkPeriodChain(c.periods);
+    same(`period chain: ${c.name}`, r.problems.map((x) => x.rule).sort().join(" "), [...c.problems].sort().join(" "));
+  }
   return { spec: v.spec, passed: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length, results };
 }

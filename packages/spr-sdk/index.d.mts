@@ -61,6 +61,10 @@ export declare class SprBook {
   verifyRecord(recordId: string): SealCheck & { record_id: string; core_fields: CoreCheck; key_id: string; how_to_check: string };
   listRecords(opts?: { all?: boolean }): { record_id: string; rail: string; amount_minor: number; currency: string; settled_on: string; counterparty: string | null; intent_id: string | null; within_consent: boolean | null; payload_sha256: string }[];
   exportPackage(outDir: string, opts?: { overwrite?: boolean }): { folder: string; files: string[]; verified: boolean; passed: number; failed: number };
+  /** RFC 0003 (proposed): seals a statement of every record dated from `from` to `to` (YYYY-MM-DD), naming the statement before. */
+  closePeriod(from: string, to: string, opts?: { reason?: string }): { status: "closed" | "restated" | "unchanged" | "changed"; period: any; seal?: any; sealed?: false; how?: string };
+  periodPackFiles(from: string, to: string): Record<string, string>;
+  exportPeriod(from: string, to: string, outDir: string, opts?: { overwrite?: boolean }): { folder: string; files: string[]; verified: boolean; passed: number; failed: number; within_consent: boolean };
   /** The book's payments as xBRL-CSV in the concepts of the draft Machine Payment Profile for XBRL GL. */
   exportXbrlCsv(outDir: string, opts?: { overwrite?: boolean }): { folder: string; files: string[]; rows: number; namespace: string };
   /** The book's public key, which finance registers with Luca once. */
