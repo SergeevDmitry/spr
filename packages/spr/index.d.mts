@@ -49,13 +49,15 @@ export type ConsentRuleId = "C1" | "C2" | "C3" | "C4" | "C5" | "C6" | "C7" | "C8
 export interface RuleFinding { rule: string; name: string; record_id?: string; intent_id?: string; detail: string }
 export interface PackageCheck { kind: "book" | "package"; ok: boolean; trust: "expected-key" | "untrusted" | "consistency-only"; signers: string[]; expected_keys: string[]; passed: number; failed: number; results: { what: string; ok: boolean; detail: string }[];
   /** RFC 0002 (proposed): payments that break a consent rule, rules the facts in the package cannot settle, and outflows with no intent. */
-  consent: { ok: boolean; violations: RuleFinding[]; unverified: RuleFinding[]; no_intent: string[] } }
+  consent: { ok: boolean; violations: RuleFinding[]; unverified: RuleFinding[]; no_intent: string[] };
+  /** RFC 0003 (proposed): how many period statements the package holds, and those not closed by a closing key (rule P7). */
+  periods: { statements: number; findings: ClosingFinding[] } }
 export declare const KEY_ROTATION_SCHEMA: "luca.key-rotation/0.1";
 export declare function checkKeyHandover(row: any, keys: Map<string, any> | Record<string, any>): { ok: boolean; detail: string };
 export declare const PACKAGE_FILES: string[];
 export declare function checkRecordSet(payloads: any[]): { ok: boolean; problems: string[] };
 /** expectedKeys: the company's public keys (PEM) or key IDs, from the company itself. Without them the result is consistency only. */
-export declare function verifyPackage(read: (name: string) => Buffer | null, opts?: { expectedKeys?: string[] }): PackageCheck;
+export declare function verifyPackage(read: (name: string) => Buffer | null, opts?: { expectedKeys?: string[]; buyerKeys?: string[]; /** Finance's public keys: every period statement must be sealed by one. */ closingKeys?: string[] }): PackageCheck;
 
 // ---- RFC 0002 (proposed): consent rules a checker works out for itself ----
 export declare const CONSENT_SKEW_SECONDS: 120;
@@ -65,6 +67,14 @@ export declare function currentVersions<T extends { record_id: string; supersede
 export declare function checkConsent(set: { intents?: any[]; withdrawals?: any[]; records?: any[] }): { ok: boolean; violations: RuleFinding[]; misstated: RuleFinding[]; unverified: RuleFinding[]; no_intent: string[] };
 /** The rules an outflow with no intent leaves unsettled. */
 export declare const RULES_NEEDING_AN_INTENT: ConsentRuleId[];
+/** RFC 0003 (proposed): a key the company gives one job. The only role is "closing", for period statements. */
+export declare const KEY_ROLE_SCHEMA: "luca.key-role/0.1";
+export declare const KEY_ROLES: ["closing"];
+export declare function checkKeyRole(row: any, keys: Map<string, any> | Record<string, any>): { ok: boolean; detail: string };
+export declare function keyRoleOf(keyId: string, keys: Map<string, any> | any[]): "closing" | "records";
+export interface ClosingFinding { rule: "P7"; name: string; from: string; to: string; key_id: string; detail: string }
+export declare function checkClosing(set: { keys?: any[]; statements?: { payload: any; seal: any }[]; records?: { payload: any; seal: any }[]; others?: { what: string; seal: any }[] }): { ok: boolean; findings: ClosingFinding[]; misused: { key_id: string; what: string }[] };
+export declare function periodSummary(periods: { statements?: number; findings?: ClosingFinding[] }, strict?: boolean): string | null;
 /** The last line a checker prints about consent, whatever its exit code. */
 export declare function consentSummary(consent: { violations?: RuleFinding[]; unverified?: RuleFinding[]; no_intent?: string[] }, strict?: boolean): string;
 

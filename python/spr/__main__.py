@@ -1,4 +1,4 @@
-"""python -m spr <package folder> [--key <public key file or key ID>]... [--buyer-key <public key file or key ID>]... [--consent] [--json]  |  python -m spr --vectors [--proposed] [<vectors.json>] [--json]
+"""python -m spr <package folder> [--key <public key file or key ID>]... [--buyer-key <public key file or key ID>]... [--closing-key <public key file or key ID>]... [--consent] [--json]  |  python -m spr --vectors [--proposed] [<vectors.json>] [--json]
 
 Without --key the result shows the package is consistent with the keys it carries: anyone can make a consistent
 package with a key of their own. With the company's public key (from the company, not from the package), every seal
@@ -7,26 +7,28 @@ sealed by that buyer key. With --vectors and no file, the vectors packed with th
 vectors of RFCs still open for comment.
 
 The consent rules (RFC 0002) are worked out from the sealed facts, and every payment that breaks one is listed by rule ID.
+Each period statement must be sealed by a key the company gave the closing role (RFC 0003, rule P7); with --closing-key
+(finance's public key, from finance), every statement must be sealed by that key.
 Exit code 0 when every check passes, 1 when a check fails, 2 when the command is wrong. With --consent, also 3 when the
-package is intact but a payment breaks a consent rule; without it, a broken rule is listed and the code stays 0, since a
-book may truthfully record a payment made outside its intent."""
+package is intact but a payment breaks a consent rule, an outflow has no intent, or a period was not closed by a closing
+key; without it these are listed and counted, and the code stays 0, since a book may truthfully hold them."""
 import json
 import os
 import re
 import sys
 
 from . import run_vectors, verify_folder
-from .format import RULES_NEEDING_AN_INTENT, consent_summary
+from .format import RULES_NEEDING_AN_INTENT, consent_summary, period_summary
 
 args = sys.argv[1:]
 as_json = "--json" in args
-keys, buyers, rest, i = [], [], [], 0
+keys, buyers, closers, rest, i = [], [], [], [], 0
 while i < len(args):
-    if args[i] in ("--key", "--buyer-key"):
+    if args[i] in ("--key", "--buyer-key", "--closing-key"):
         if i + 1 >= len(args):
             print(f"{args[i]} needs a public key file or a key ID")
             sys.exit(2)
-        (keys if args[i] == "--key" else buyers).append(args[i + 1])
+        (keys if args[i] == "--key" else buyers if args[i] == "--buyer-key" else closers).append(args[i + 1])
         i += 2
         continue
     if not args[i].startswith("--"):
@@ -52,7 +54,7 @@ else:
                 with open(k, encoding="utf-8") as f:
                     got.append(f.read())
         return got
-    out = verify_folder(rest[0], load(keys), load(buyers))
+    out = verify_folder(rest[0], load(keys), load(buyers), load(closers))
 if as_json:
     print(json.dumps(out, indent=2))
 else:
@@ -81,5 +83,17 @@ else:
         for x in consent["unverified"]:
             if x.get("record_id") not in bare:
                 print(f"  UNSETTLED  rule {x['rule']} ({x['name']}): {x['record_id']}\n        {x['detail']}")
+        pf = (out.get("periods") or {}).get("findings") or []
+        if pf:
+            print("\n  Period statements (RFC 0003, proposed)")
+        for x in pf:
+            print(f"  NOT CLOSED BY A CLOSING KEY  {x['from']} to {x['to']} (rule P7)\n        {x['detail']}")
         print(consent_summary(consent, "--consent" in args))
-sys.exit(1 if out["failed"] else 3 if "--consent" in args and (out.get("consent") or {}).get("violations") else 0)
+        ps = period_summary(out.get("periods"), "--consent" in args)
+        if ps:
+            print(ps)
+# With --consent, any finding a book may hold exits with 3: a broken consent rule, an outflow with no intent, or a period
+# not closed by a closing key.
+c = out.get("consent") or {}
+findings = len(c.get("violations") or []) + len(c.get("no_intent") or []) + len((out.get("periods") or {}).get("findings") or [])
+sys.exit(1 if out["failed"] else 3 if "--consent" in args and findings else 0)

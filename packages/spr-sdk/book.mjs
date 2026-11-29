@@ -20,10 +20,10 @@ import { hostname } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { realpathSync } from "node:fs";
 import { execFileSync } from "node:child_process";
-import { createPrivateKey, generateKeyPairSync, randomBytes } from "node:crypto";
+import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes } from "node:crypto";
 import * as L from "@luca-network/spr";
 
-export const SDK_PRODUCER = { name: "spr-sdk", version: "0.3.2" };
+export const SDK_PRODUCER = { name: "spr-sdk", version: "0.3.3" };
 const RECORD_SCHEMA = "luca.record/0.7";   // SPR section 6; the hosted service seals the same schema
 const INTENT_SCHEMA = "luca.intent/0.1";
 const CLOCK_SKEW_MS = 2 * 60_000;
@@ -775,13 +775,17 @@ export class SprBook {
     if (!DAY.test(from ?? "") || !DAY.test(to ?? "") || from > to) throw new Error("Give the period as two dates, YYYY-MM-DD, the first on or before the second");
     const live = this.livePeriods(), records = this.records.map((r) => r.payload);
     const same = live.find((r) => r.payload.from === from && r.payload.to === to);
+    const closer = opts.closingKey ? this.closingKeyOf(opts.closingKey) : null;
     const base = { entity: this.cfg.entity, from, to, timeZone: this.cfg.timeZone, records, closedAt: iso(this.now()), producer: this.cfg.producer };
     let payload;
     if (same) {
       const fresh = L.buildPeriod({ ...base, previous: null });
-      if (fresh.records.root === same.payload.records.root && L.canonicalize(fresh.totals) === L.canonicalize(same.payload.totals))
-        return { status: "unchanged", period: same.payload, seal: same.seal };
-      const reason = typeof opts.reason === "string" ? opts.reason.trim() : "";
+      const unchanged = fresh.records.root === same.payload.records.root && L.canonicalize(fresh.totals) === L.canonicalize(same.payload.totals);
+      // A period closed with the book's own key, closed again by finance with the closing key: the same records, restated
+      // so the current statement is the closing key's.
+      const reseal = unchanged && closer && L.keyRoleOf(same.seal.key_id, this.keyring) !== "closing";
+      if (unchanged && !reseal) return { status: "unchanged", period: same.payload, seal: same.seal };
+      const reason = typeof opts.reason === "string" && opts.reason.trim() ? opts.reason.trim() : reseal ? "Closed with the closing key" : "";
       if (!reason) return { status: "changed", sealed: false, period: same.payload,
         how: `Records dated ${from} to ${to} changed after the period closed (now ${fresh.records.count}, the statement counts ${same.payload.records.count}). To seal a restated statement, call again with { reason }.` };
       payload = { ...L.buildPeriod({ ...base, supersedes: same.payload }), previous: same.payload.previous, reason };
@@ -794,9 +798,38 @@ export class SprBook {
       if (last && from !== next) throw new Error(`The next period starts ${next}, the day after ${last.payload.to}; a gap would leave records outside every statement`);
       payload = L.buildPeriod({ ...base, previous: last?.payload ?? null });
     }
-    const row = this.sealRow(payload);
+    // Sealed with the closing key when one is given (rule P7): a key the company gave the closing role, held by finance
+    // and never by the agent. Without one, the book's own key seals it, and a checker reports that under P7.
+    const row = closer ? { payload, seal: L.sealWith(payload, closer) } : this.sealRow(payload);
     this.append("periods.jsonl", row);
-    return { status: payload.version > 1 ? "restated" : "closed", period: payload, seal: row.seal };
+    return { status: payload.version > 1 ? "restated" : "closed", period: payload, seal: row.seal, closed_by: row.seal.key_id, closing_key: Boolean(closer) };
+  }
+  // RFC 0003 (proposed): the book's key gives a key the closing role. Pass finance's public key; finance keeps the private
+  // key, so the agent's key can seal records and never close a period. keys.jsonl gains the key with the grant, sealed
+  // by the book's key. The book's key stays the book's key.
+  addClosingKey(publicKey) {
+    return this.locked(() => {
+      const pem = L.publicKeyPemOf(typeof publicKey === "string" ? createPublicKey(publicKey) : publicKey);
+      const id = L.keyIdFor(pem);
+      if (id === this.keyId) throw new Error("The closing key must be a key other than the book's own key, which seals the records");
+      if (TEST_KEY_IDS.has(id)) throw new Error(`Key ${id} is a published test key from the SPR vectors; use a key of your own`);
+      const have = this.keyring.get(id);
+      if (have) {
+        if (L.keyRoleOf(id, this.keyring) === "closing") return { key_id: id, status: "unchanged" };
+        throw new Error(`Key ${id} is already in this book with another role`);
+      }
+      const grant = { schema: L.KEY_ROLE_SCHEMA, from: this.keyId, to: id, to_public_pem: pem, role: "closing", at: iso(this.now()), entity: this.cfg.entity };
+      this.append("keys.jsonl", { key_id: id, algorithm: "ed25519", public_pem: pem, created_at: grant.at, owner: this.cfg.entity,
+        delegation: { payload: grant, seal: L.sealWith(grant, this.key) } });
+      return { key_id: id, status: "added", role: "closing" };
+    });
+  }
+  closingKeyOf(key) {
+    const k = typeof key === "string" ? createPrivateKey(key) : key;
+    if (k?.type !== "private") throw new Error("Give the closing key's private key to close a period with it");
+    const id = L.keyIdFor(k);
+    if (L.keyRoleOf(id, this.keyring) !== "closing") throw new Error(`Key ${id} has not been given the closing role in this book; call addClosingKey with its public key first`);
+    return k;
   }
   // A package for one closed period: every version of each record dated in it, the intents and withdrawals they name,
   // the statements before it (periods.jsonl) and its own statement (period.json), under a sealed manifest.
@@ -828,7 +861,8 @@ export class SprBook {
     mkdirSync(outDir, { recursive: true });
     for (const [n, text] of Object.entries(files)) writeFileSync(join(outDir, n), text);
     const check = L.verifyPackage((n) => existsSync(join(outDir, n)) ? readFileSync(join(outDir, n)) : null, { expectedKeys: [this.keyId] });
-    return { folder: outDir, files: Object.keys(files), verified: check.ok, passed: check.passed, failed: check.failed, within_consent: check.consent.ok };
+    return { folder: outDir, files: Object.keys(files), verified: check.ok, passed: check.passed, failed: check.failed, within_consent: check.consent.ok,
+      closed_by_closing_key: check.periods.findings.length === 0 };
   }
 
   // ---- the label (SPR section 7) ----

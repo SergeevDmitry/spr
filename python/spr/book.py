@@ -27,7 +27,7 @@ from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from . import format as L
 
-SDK_PRODUCER = {"name": "spr-sdk-python", "version": "0.3.2"}
+SDK_PRODUCER = {"name": "spr-sdk-python", "version": "0.3.3"}
 RECORD_SCHEMA = "luca.record/0.7"
 INTENT_SCHEMA = "luca.intent/0.1"
 CLOCK_SKEW = timedelta(minutes=2)
@@ -1083,12 +1083,15 @@ class SprBook:
         replaced = {r["payload"].get("supersedes") for r in self.periods if r["payload"].get("supersedes")}
         return sorted((r for r in self.periods if r["seal"]["payload_sha256"] not in replaced), key=lambda r: r["payload"]["from"])
 
-    def close_period(self, start: str, end: str, reason: Optional[str] = None) -> dict:
+    def close_period(self, start: str, end: str, reason: Optional[str] = None, closing_key=None) -> dict:
         """Closes an accounting period: seals a statement of every record dated in it (how many, their Merkle root and the
         totals by currency and direction), naming the statement of the period before. Periods close in order, with no gap.
         A record dated in a closed period and sealed after it closed makes the statement out of date: closing the period
-        again with a reason seals a restated version that names the one it replaces."""
+        again with a reason seals a restated version that names the one it replaces.
+        closing_key: the private key of a key given the closing role (finance's, never the agent's). Without it the book's
+        own key seals the statement, and a checker reports that under rule P7."""
         def run():
+            closer = self._closing_key_of(closing_key) if closing_key is not None else None
             day = re.compile(r"^\d{4}-\d{2}-\d{2}$")
             if not isinstance(start, str) or not isinstance(end, str) or not day.match(start) or not day.match(end) or start > end:
                 raise ValueError("Give the period as two dates, YYYY-MM-DD, the first on or before the second")
@@ -1097,9 +1100,12 @@ class SprBook:
             base = dict(entity=self.entity, start=start, end=end, time_zone=self.time_zone, records=records, closed_at=_iso(self._now()), producer=self.producer)
             if same:
                 fresh = L.build_period(**base)
-                if fresh["records"]["root"] == same["payload"]["records"]["root"] and L.canonicalize(fresh["totals"]) == L.canonicalize(same["payload"]["totals"]):
+                unchanged = fresh["records"]["root"] == same["payload"]["records"]["root"] and L.canonicalize(fresh["totals"]) == L.canonicalize(same["payload"]["totals"])
+                # Closed with the book's own key, closed again by finance with the closing key: restated, same records.
+                reseal = unchanged and closer is not None and L.key_role_of(L.normalize_seal(same["seal"])["key_id"], self.keyring) != "closing"
+                if unchanged and not reseal:
                     return {"status": "unchanged", "period": same["payload"], "seal": same["seal"]}
-                why = reason.strip() if isinstance(reason, str) else ""
+                why = reason.strip() if isinstance(reason, str) and reason.strip() else "Closed with the closing key" if reseal else ""
                 if not why:
                     return {"status": "changed", "sealed": False, "period": same["payload"],
                             "how": f"Records dated {start} to {end} changed after the period closed (now {fresh['records']['count']}, the statement counts "
@@ -1116,10 +1122,42 @@ class SprBook:
                 if last and start != nxt:
                     raise ValueError(f"The next period starts {nxt}, the day after {last['payload']['to']}; a gap would leave records outside every statement")
                 payload = L.build_period(**base, previous=last["payload"] if last else None)
-            row = self._seal_row(payload)
+            row = {"payload": payload, "seal": L.seal_with(payload, closer)} if closer is not None else self._seal_row(payload)
             self._append("periods.jsonl", row)
-            return {"status": "restated" if payload["version"] > 1 else "closed", "period": payload, "seal": row["seal"]}
+            return {"status": "restated" if payload["version"] > 1 else "closed", "period": payload, "seal": row["seal"],
+                    "closed_by": L.normalize_seal(row["seal"])["key_id"], "closing_key": closer is not None}
         return self._locked(run)
+
+    def add_closing_key(self, public_key) -> dict:
+        """RFC 0003 (proposed): the book's key gives a key the closing role. Pass finance's public key (PEM or key object);
+        finance keeps the private key, so the agent's key seals records and never closes a period. keys.jsonl gains the key
+        with the grant, sealed by the book's key. The book's key stays the book's key."""
+        def run():
+            pem = L.public_key_pem_of(public_key)
+            kid = L.key_id_for(pem)
+            if kid == self.key_id:
+                raise ValueError("The closing key must be a key other than the book's own key, which seals the records")
+            if kid in TEST_KEY_IDS:
+                raise ValueError(f"Key {kid} is a published test key from the SPR vectors; use a key of your own")
+            if kid in self.keyring:
+                if L.key_role_of(kid, self.keyring) == "closing":
+                    return {"key_id": kid, "status": "unchanged"}
+                raise ValueError(f"Key {kid} is already in this book with another role")
+            grant = {"schema": L.KEY_ROLE_SCHEMA, "from": self.key_id, "to": kid, "to_public_pem": pem, "role": "closing",
+                     "at": _iso(self._now()), "entity": self.entity}
+            self._append("keys.jsonl", {"key_id": kid, "algorithm": "ed25519", "public_pem": pem, "created_at": grant["at"], "owner": self.entity,
+                                        "delegation": {"payload": grant, "seal": L.seal_with(grant, self.key)}})
+            return {"key_id": kid, "status": "added", "role": "closing"}
+        return self._locked(run)
+
+    def _closing_key_of(self, key):
+        k = serialization.load_pem_private_key(key.encode() if isinstance(key, str) else key, None) if isinstance(key, (str, bytes)) else key
+        if not isinstance(k, ed25519.Ed25519PrivateKey):
+            raise ValueError("Give the closing key's private Ed25519 key to close a period with it")
+        kid = L.key_id_for(k)
+        if L.key_role_of(kid, self.keyring) != "closing":
+            raise ValueError(f"Key {kid} has not been given the closing role in this book; call add_closing_key with its public key first")
+        return k
 
     def period_pack_files(self, start: str, end: str) -> dict:
         """A package for one closed period: every version of each record dated in it, the intents and withdrawals they
@@ -1158,7 +1196,7 @@ class SprBook:
                 f.write(text)
         check = verify_folder(out_dir, expected_keys=[self.key_id])
         return {"folder": out_dir, "files": list(files), "verified": check["ok"], "passed": check["passed"], "failed": check["failed"],
-                "within_consent": check["consent"]["ok"]}
+                "within_consent": check["consent"]["ok"], "closed_by_closing_key": not check["periods"]["findings"]}
 
     # ---- Luca, the hosted service (optional) ----
     def send_to_luca(self, url: Optional[str] = None, api_key: Optional[str] = None, max_records: int = PART_MAX_RECORDS,
@@ -1231,7 +1269,7 @@ def _luca_call(url: Optional[str], api_key: Optional[str], path: str, body: dict
         raise LucaError(e.code, detail.get("error") or f"Luca answered {e.code}", detail) from None
 
 
-def verify_folder(folder: str, expected_keys: Optional[list] = None, buyer_keys: Optional[list] = None) -> dict:
+def verify_folder(folder: str, expected_keys: Optional[list] = None, buyer_keys: Optional[list] = None, closing_keys: Optional[list] = None) -> dict:
     """Checks a package folder, reading only the package's own files, from inside the folder, and no links."""
     root = os.path.realpath(folder)
 
@@ -1248,4 +1286,4 @@ def verify_folder(folder: str, expected_keys: Optional[list] = None, buyer_keys:
             raise ValueError(f"{name} is outside the package folder")
         with open(real, "rb") as f:
             return f.read()
-    return L.verify_package(read, expected_keys, buyer_keys)
+    return L.verify_package(read, expected_keys, buyer_keys, closing_keys)

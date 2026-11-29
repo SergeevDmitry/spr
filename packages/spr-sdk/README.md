@@ -160,7 +160,16 @@ book.closePeriod("2026-10-01", "2026-10-31");                         // status:
 book.exportPeriod("2026-10-01", "2026-10-31", "./books-2026-10");      // the period's records, its statement and the ones before
 ```
 
-Closing the same period again returns `unchanged`, or `changed` if a record dated in it was sealed after the close; pass `{ reason }` to seal a restatement. The names are provisional until the RFC is decided.
+Closing the same period again returns `unchanged`, or `changed` if a record dated in it was sealed after the close; pass `{ reason }` to seal a restatement.
+
+Finance should close the month with a key of its own, which the agent never holds. Give that key the closing role once, from its public key, then close with its private key:
+
+```js
+book.addClosingKey(financePublicKeyPem);
+book.closePeriod("2026-10-01", "2026-10-31", { closingKey: financePrivateKeyPem });
+```
+
+A checker reports any period closed by another key under rule P7, and `spr-verify <folder> --closing-key <finance's public key>` confirms finance's key closed each one. The names are provisional until the RFC is decided.
 
 ## Send the book to Luca (optional)
 

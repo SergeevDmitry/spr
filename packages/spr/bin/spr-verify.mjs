@@ -3,7 +3,8 @@
 // key it names, the core fields, version chains, each record's intent, the intent nonce where a record says the
 // payment was bound, and every key handover.
 //
-//   spr-verify <package folder> [--key <public key file or key ID>]... [--buyer-key <public key file or key ID>]... [--consent] [--json]
+//   spr-verify <package folder> [--key <public key file or key ID>]... [--buyer-key <public key file or key ID>]...
+//              [--closing-key <public key file or key ID>]... [--consent] [--json]
 //   spr-verify --vectors        checks this library against vectors/vectors.json
 //   spr-verify --vectors --proposed   against vectors/proposed.json: the vectors of RFCs still open for comment
 //
@@ -14,13 +15,17 @@
 // The consent rules (RFC 0002) are worked out from the sealed intents, withdrawals and records, and every payment that
 // breaks one is listed by rule ID. A record that claims more than its facts show fails the package.
 //
+// Each period statement must be sealed by a key the company gave the closing role (RFC 0003, rule P7); a statement
+// sealed by another key is listed. With --closing-key (finance's public key, from finance), every statement must be
+// sealed by that key.
+//
 // Exit code 0 when every check passes, 1 when a check fails, 2 when the command is wrong. With --consent, also 3 when
-// the package is intact but a payment breaks a consent rule; without it, a broken rule is listed and the code stays 0,
-// since a book may truthfully record a payment made outside its intent.
+// the package is intact but a payment breaks a consent rule, an outflow has no intent, or a period was not closed by a
+// closing key. Without it these are listed and counted, and the code stays 0, since a book may truthfully hold them.
 import { readFileSync, existsSync, lstatSync, realpathSync } from "node:fs";
 import { join, dirname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { verifyPackage, PACKAGE_FILES, RULES_NEEDING_AN_INTENT, consentSummary } from "../index.mjs";
+import { verifyPackage, PACKAGE_FILES, RULES_NEEDING_AN_INTENT, consentSummary, periodSummary } from "../index.mjs";
 import { runVectors } from "../vectors/run.mjs";
 
 const args = process.argv.slice(2);
@@ -32,19 +37,19 @@ if (args.includes("--vectors")) {
   else { for (const r of out.results) console.log(`  ${r.ok ? "PASS" : "FAIL"}  ${r.what}${r.ok || !r.detail ? "" : `\n        ${r.detail}`}`); console.log(`\n${out.passed} passed, ${out.failed} failed`); }
   process.exit(out.failed ? 1 : 0);
 }
-const keys = [], buyers = [], rest = [];
+const keys = [], buyers = [], closers = [], rest = [];
 for (let i = 0; i < args.length; i++) {
-  if (args[i] === "--key" || args[i] === "--buyer-key") {
+  if (args[i] === "--key" || args[i] === "--buyer-key" || args[i] === "--closing-key") {
     const flag = args[i], v = args[++i];
     if (!v) { console.error(`${flag} needs a public key file or a key ID`); process.exit(2); }
-    (flag === "--key" ? keys : buyers).push(v);
+    (flag === "--key" ? keys : flag === "--buyer-key" ? buyers : closers).push(v);
   }
   else if (!args[i].startsWith("--")) rest.push(args[i]);
 }
 const dir = rest[0];
-if (!dir) { console.error("usage: spr-verify <package folder> [--key <public key file or key ID>]... [--buyer-key <public key file or key ID>]... [--consent] [--json] | --vectors"); process.exit(2); }
+if (!dir) { console.error("usage: spr-verify <package folder> [--key <public key file or key ID>]... [--buyer-key <public key file or key ID>]... [--closing-key <public key file or key ID>]... [--consent] [--json] | --vectors"); process.exit(2); }
 const load = (ks) => ks.map((k) => /^ed25519:[0-9a-f]{16}$/.test(k) ? k : readFileSync(k, "utf8"));
-const expectedKeys = load(keys), buyerKeys = load(buyers);
+const expectedKeys = load(keys), buyerKeys = load(buyers), closingKeys = load(closers);
 
 // Only the package's own files, read from inside its folder: no other names, no links, nothing outside.
 const root = realpathSync(resolve(dir));
@@ -57,7 +62,7 @@ const read = (name) => {
   if (!real.startsWith(root + sep)) throw new Error(`${name} is outside the package folder`);
   return readFileSync(real);
 };
-const out = verifyPackage(read, { expectedKeys, buyerKeys });
+const out = verifyPackage(read, { expectedKeys, buyerKeys, closingKeys });
 if (asJson) console.log(JSON.stringify(out, null, 2));
 else {
   console.log(`  Sealed by: ${out.signers.join(", ") || "nothing sealed"}`);
@@ -77,6 +82,16 @@ else {
     for (const id of noIntent) console.log(`  NO INTENT  ${id}: rules ${RULES_NEEDING_AN_INTENT.join(", ")} unsettled\n        ${unverified.find((x) => x.record_id === id)?.detail ?? ""}`);
     for (const x of settledElsewhere) console.log(`  UNSETTLED  rule ${x.rule} (${x.name}): ${x.record_id}\n        ${x.detail}`);
   }
+  const pf = out.periods?.findings ?? [];
+  if (pf.length) {
+    console.log("\n  Period statements (RFC 0003, proposed)");
+    for (const x of pf) console.log(`  NOT CLOSED BY A CLOSING KEY  ${x.from} to ${x.to} (rule P7)\n        ${x.detail}`);
+  }
   console.log(consentSummary(out.consent, args.includes("--consent")));
+  const ps = periodSummary(out.periods, args.includes("--consent"));
+  if (ps) console.log(ps);
 }
-process.exit(out.failed ? 1 : args.includes("--consent") && out.consent.violations.length ? 3 : 0);
+// With --consent, any finding a book may hold exits with 3: a broken consent rule, an outflow with no intent, or a
+// period not closed by a closing key.
+const findings = out.consent.violations.length + (out.consent.no_intent?.length ?? 0) + (out.periods?.findings?.length ?? 0);
+process.exit(out.failed ? 1 : args.includes("--consent") && findings ? 3 : 0);

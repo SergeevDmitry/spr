@@ -5,7 +5,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { join, resolve, sep } from "node:path";
 import { lstatSync } from "node:fs";
-import { sprTools, SDK_PRODUCER } from "@luca-network/spr-sdk";
+import { sprTools, SDK_PRODUCER, spr as L } from "@luca-network/spr-sdk";
 
 const obj = (properties, required = []) => ({ type: "object", properties, required });
 
@@ -50,8 +50,9 @@ export function mcpTools(book, opts = {}) {
     // Period statements (proposed, RFC 0003): a sealed count, Merkle root and totals of the records dated in a period.
     { name: "list_periods", description: "Lists the closed periods in your company's book, oldest first, one entry per period with its current statement: from, to, version, closed_at, the number of records, the Merkle root, the totals by currency and direction, and the statement's payload_sha256. Use it to see which periods are closed before closing the next one or exporting one.",
       parameters: obj({}), run: () => book.livePeriods().map((r) => ({ from: r.payload.from, to: r.payload.to, version: r.payload.version, closed_at: r.payload.closed_at,
-        records: r.payload.records.count, root: r.payload.records.root, totals: r.payload.totals, reason: r.payload.reason ?? null, payload_sha256: r.seal.payload_sha256 })), readOnly: true },
-    { name: "close_period", description: "Seals a statement of the records dated in a period: how many there are, their Merkle root and the totals, naming the statement of the period before. A record left out later, or one added after the close, then shows up when the book is checked. Close periods in order, each starting the day after the last one ended. Usually done by finance at month end: call it only when asked to close a period. Returns status closed; unchanged if the period is already closed with the same records; changed, with nothing sealed, if records dated in it were sealed after it closed, in which case call again with a reason to seal a restated statement.",
+        records: r.payload.records.count, root: r.payload.records.root, totals: r.payload.totals, reason: r.payload.reason ?? null, payload_sha256: r.seal.payload_sha256,
+        closed_by: r.seal.key_id, closing_key: L.keyRoleOf(r.seal.key_id, book.keyring) === "closing" })), readOnly: true },
+    { name: "close_period", description: "Seals a statement of the records dated in a period: how many there are, their Merkle root and the totals, naming the statement of the period before. A record left out later, or one added after the close, then shows up when the book is checked. Close periods in order, each starting the day after the last one ended. Usually done by finance at month end: call it only when asked to close a period. This server seals with the book's own key, so a checker reports the statement under rule P7 until finance closes the period again with its closing key. Returns status closed; unchanged if the period is already closed with the same records; changed, with nothing sealed, if records dated in it were sealed after it closed, in which case call again with a reason to seal a restated statement.",
       parameters: obj({ from: { type: "string", description: "The period's first day, YYYY-MM-DD, in the book's time zone" },
         to: { type: "string", description: "The period's last day, YYYY-MM-DD" },
         reason: { type: "string", description: "Only to restate a period already closed: why its records changed" } }, ["from", "to"]),

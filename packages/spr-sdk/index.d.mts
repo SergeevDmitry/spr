@@ -62,9 +62,11 @@ export declare class SprBook {
   listRecords(opts?: { all?: boolean }): { record_id: string; rail: string; amount_minor: number; currency: string; settled_on: string; counterparty: string | null; intent_id: string | null; within_consent: boolean | null; payload_sha256: string }[];
   exportPackage(outDir: string, opts?: { overwrite?: boolean }): { folder: string; files: string[]; verified: boolean; passed: number; failed: number };
   /** RFC 0003 (proposed): seals a statement of every record dated from `from` to `to` (YYYY-MM-DD), naming the statement before. */
-  closePeriod(from: string, to: string, opts?: { reason?: string }): { status: "closed" | "restated" | "unchanged" | "changed"; period: any; seal?: any; sealed?: false; how?: string };
+  closePeriod(from: string, to: string, opts?: { reason?: string; /** The private key of a key given the closing role; finance's, never the agent's. */ closingKey?: string | import("node:crypto").KeyObject }): { status: "closed" | "restated" | "unchanged" | "changed"; period: any; seal?: any; sealed?: false; how?: string; closed_by?: string; closing_key?: boolean };
+  /** RFC 0003 (proposed): give a key the closing role, from its public key. */
+  addClosingKey(publicKey: string | import("node:crypto").KeyObject): { key_id: string; status: "added" | "unchanged"; role?: "closing" };
   periodPackFiles(from: string, to: string): Record<string, string>;
-  exportPeriod(from: string, to: string, outDir: string, opts?: { overwrite?: boolean }): { folder: string; files: string[]; verified: boolean; passed: number; failed: number; within_consent: boolean };
+  exportPeriod(from: string, to: string, outDir: string, opts?: { overwrite?: boolean }): { folder: string; files: string[]; verified: boolean; passed: number; failed: number; within_consent: boolean; closed_by_closing_key: boolean };
   /** The book's payments as xBRL-CSV in the concepts of the draft Machine Payment Profile for XBRL GL. */
   exportXbrlCsv(outDir: string, opts?: { overwrite?: boolean }): { folder: string; files: string[]; rows: number; namespace: string };
   /** The book's public key, which finance registers with Luca once. */
