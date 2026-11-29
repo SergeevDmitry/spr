@@ -2,6 +2,19 @@
 
 Versions apply to all four packages together: `@luca-network/spr`, `@luca-network/spr-sdk`, `@luca-network/spr-mcp` and `spr-sdk` for Python. The format is draft 1 throughout (`spr/draft-1`); a book written by any of these versions opens in any other.
 
+## 0.3.3 (29 November 2026)
+
+After comment on RFCs 0002 and 0003.
+
+**New**
+- **A closing key (RFC 0003, rule P7).** The book's key can give another key the closing role: `book.addClosingKey(publicKey)` (Python: `add_closing_key`) seals a grant, `luca.key-role/0.1`, in `keys.jsonl`. Finance keeps the private key and closes the month with it: `book.closePeriod(from, to, { closingKey })` (Python: `closing_key=`). A period the agent closed with its own key, closed again with the closing key, is restated with the same records.
+- **P7 in the checkers.** Each statement in force must be sealed by a key with the closing role, which sealed no record dated in the period. One that breaks P7 is listed and counted on the last line; a closing key that sealed anything other than a statement fails the package. `--closing-key` takes finance's public key: every statement in force must then be sealed by it. `checkClosing`, `checkKeyRole`, `keyRoleOf` and `periods` in the result of `verifyPackage` (Python: `check_closing`, `check_key_role`, `key_role_of`).
+- Seven test cases for P7 in `proposed.json`, sealed with RFC 8032's test keys.
+
+**Changed**
+- `--consent` now exits with 3 for an outflow with no intent and for a period not closed by a closing key, as well as for a broken consent rule.
+- `exportPeriod` and `export_period` say whether the period was closed by a closing key (`closed_by_closing_key`). The MCP server's `list_periods` shows which key closed each period.
+
 ## 0.3.2 (29 November 2026)
 
 Changes to RFCs 0002 and 0003 during their comment period, after review.

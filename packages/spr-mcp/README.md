@@ -52,7 +52,7 @@ Node.js 20 or later. The packages are ES modules: load them with `import`, not `
 | `export_package` | A copy of the book with a sealed manifest, into a named folder under the export folder, for an auditor or a counterparty |
 | `export_xbrl_csv` | The book's payments as xBRL-CSV, in the concepts of the draft Machine Payment Profile for XBRL GL, into a named folder under the export folder |
 | `list_periods` | The closed periods and their sealed statements |
-| `close_period` | Seal a statement of the records dated in a period, so a record left out or added later shows up (proposed, RFC 0003) |
+| `close_period` | Seal a statement of the records dated in a period, so a record left out or added later shows up (proposed, RFC 0003). It seals with the book's key, so a checker reports it under rule P7 until finance closes the period again with its closing key |
 | `export_period` | One closed period, with its statement and the ones before it, into a named folder under the export folder |
 | `send_to_luca` | Send the book to Luca's hosted service (only when `LUCA_URL` and `LUCA_API_KEY` are set) |
 

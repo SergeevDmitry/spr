@@ -136,5 +136,72 @@ class Periods(unittest.TestCase):
         self.assertEqual(built, p)
 
 
+
+class ClosingKey(unittest.TestCase):
+    def setUp(self):
+        self.dir, self.out = tempfile.mkdtemp(), tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+        shutil.rmtree(self.out, ignore_errors=True)
+
+    def cli(self, *extra):
+        return subprocess.run([sys.executable, "-m", "spr", self.out, *extra], capture_output=True, text=True, cwd=os.path.join(HERE, ".."))
+
+    def test_finance_closes_the_month_with_a_closing_key(self):
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+        now = Clock("2026-10-05T12:00:00Z")
+        book = SprBook(dir=self.dir, agent_id="agt_ops", entity="Example Co", now=now)
+        book.seal(rail="stripe", source_id="ch_1", amount_minor=1200, currency="USD")
+        now.set("2026-11-02T09:00:00Z")
+        self.assertFalse(book.close_period("2026-10-01", "2026-10-31")["closing_key"])
+        book.export_package(self.out, overwrite=True)
+        v = spr.verify_folder(self.out, expected_keys=[book.key_id])
+        self.assertTrue(v["ok"], [r for r in v["results"] if not r["ok"]])
+        self.assertEqual([x["rule"] for x in v["periods"]["findings"]], ["P7"])
+        plain = self.cli("--key", book.key_id)
+        self.assertEqual(plain.returncode, 0, plain.stdout)
+        self.assertTrue(plain.stdout.strip().splitlines()[-1].startswith("Period statements (RFC 0003, proposed): 1 of 1 not closed by a closing key (rule P7). Add --consent"))
+        self.assertEqual(self.cli("--key", book.key_id, "--consent").returncode, 3)
+
+        finance = ed25519.Ed25519PrivateKey.generate()
+        self.assertEqual(book.add_closing_key(finance.public_key())["status"], "added")
+        self.assertEqual(book.add_closing_key(spr.public_key_pem_of(finance))["status"], "unchanged")
+        with self.assertRaises(ValueError):
+            book.add_closing_key(book.key)
+        with self.assertRaises(ValueError):
+            book.close_period("2026-10-01", "2026-10-31", closing_key=ed25519.Ed25519PrivateKey.generate())
+        re_ = book.close_period("2026-10-01", "2026-10-31", closing_key=finance)
+        self.assertEqual((re_["status"], re_["closing_key"], re_["period"]["version"]), ("restated", True, 2))
+        book.export_package(self.out, overwrite=True)
+        v = spr.verify_folder(self.out, expected_keys=[book.key_id])
+        self.assertTrue(v["ok"], [r for r in v["results"] if not r["ok"]])
+        self.assertEqual(v["trust"], "expected-key")
+        self.assertEqual(v["periods"]["findings"], [])
+        fid = spr.key_id_for(finance)
+        closed = self.cli("--key", book.key_id, "--closing-key", fid)
+        self.assertEqual(closed.returncode, 0, closed.stdout)
+        self.assertEqual(closed.stdout.strip().splitlines()[-1], "Period statements (RFC 0003, proposed): closed by a closing key")
+        self.assertEqual(self.cli("--key", book.key_id, "--closing-key", spr.key_id_for(ed25519.Ed25519PrivateKey.generate())).returncode, 1)
+
+    def test_an_outflow_with_no_intent_exits_3_with_consent(self):
+        book = SprBook(dir=self.dir, agent_id="agt_ops", entity="Example Co", now=Clock("2026-11-02T10:00:00Z"))
+        book.seal(rail="x402", source_id="0xbb01", amount_minor=5000, currency="USDC")
+        book.export_package(self.out, overwrite=True)
+        plain = self.cli("--key", book.key_id)
+        self.assertEqual(plain.returncode, 0)
+        self.assertIn("1 outflow with no intent. Add --consent to exit with 3", plain.stdout)
+        self.assertEqual(self.cli("--key", book.key_id, "--consent").returncode, 3)
+
+    def test_a_javascript_closing_key_checks_in_python(self):
+        """The closing cases were sealed in JavaScript; Python gives the same answers."""
+        with open(PROPOSED, encoding="utf-8") as f:
+            v = json.load(f)
+        out = spr.run_vectors(v)
+        closing = [r for r in out["results"] if r["what"].startswith("closing: ")]
+        self.assertEqual([r for r in closing if not r["ok"]], [])
+        self.assertEqual(len(closing), 2 * len(v["closing_cases"]))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -66,7 +66,7 @@ The reference library, the SDKs and both checkers implement this RFC from versio
 
 ## How a checker reports
 
-`spr-verify` and `python -m spr` list each broken rule as `BREAKS rule C4 (within_intent_cap): <record> <detail>`, and each outflow with no intent as `NO INTENT`. Whatever the exit code, their last line counts the findings, for example `Consent rules (RFC 0002, proposed): 1 rule broken, 2 outflows with no intent`, so that a run with no flag cannot read clean when a rule was broken. With `--consent` they exit with code 3 when the package is intact but a payment breaks a rule; otherwise they exit 0, as before, since a book may truthfully record a payment made outside its intent. A check that fails still exits 1. `verifyPackage` and `verify_package` return the findings in `consent`.
+`spr-verify` and `python -m spr` list each broken rule as `BREAKS rule C4 (within_intent_cap): <record> <detail>`, and each outflow with no intent as `NO INTENT`. Whatever the exit code, their last line counts the findings, for example `Consent rules (RFC 0002, proposed): 1 rule broken, 2 outflows with no intent`, so that a run with no flag cannot read clean when a rule was broken. With `--consent` they exit with code 3 when the package is intact but a payment breaks a rule or an outflow has no intent; otherwise they exit 0, as before, since a book may truthfully record a payment made outside its intent. A check that fails still exits 1. `verifyPackage` and `verify_package` return the findings in `consent`.
 
 ## Security and privacy
 
@@ -83,14 +83,15 @@ No new data is sealed or shared. The rules read only what a package already hold
 1. Should 120 seconds of clock difference be fixed by the format, or set by each book and sealed in it?
 2. Should C5 be broken, rather than unsettled, when the intent names a payee and the record names none?
 3. Should C7 count refunds against the total?
-4. Should an outflow with no intent break C1, rather than leave C1 to C7 and C9 unsettled? This RFC leaves them unsettled, because the format allows a record with no intent (a payment read from the rail, or made outside an SDK), and whether every outflow needs one is a policy for each book.
-5. Should `--consent` also exit with 3 when an outflow has no intent?
+4. Should an outflow with no intent break C1, rather than leave C1 to C7 and C9 unsettled? *Answered in comment: no. An absence and a contradiction are different findings, and finance needs to tell them apart. They stay unsettled.*
+5. Should `--consent` also exit with 3 when an outflow has no intent? *Answered in comment: yes, since a payment with no intent is the one finding nobody should pass silently. Adopted in 0.3.3.*
 
 Comment on the pull request that adds this file, or write to hello@luca.network.
 
 ## Changes during comment
 
 - 29 November 2026, after review: an outflow with no intent, or naming one that is not in the set, is reported as unsettled on C1 to C7 and C9 and counted on its own; before, it produced no finding at all. The checkers' last line now counts the consent findings whatever the exit code. Three test cases added. Questions 4 and 5 added.
+- 29 November 2026, after comment on questions 4 and 5: an outflow with no intent stays unsettled; with `--consent`, it exits with 3. In 0.3.3.
 
 ## Decision
 

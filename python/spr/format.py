@@ -469,7 +469,7 @@ def consent_summary(consent: Optional[dict], strict: bool = False) -> str:
     if other:
         parts.append(plural(other, "rule unsettled", "rules unsettled"))
     return "Consent rules (RFC 0002, proposed): " + ", ".join(parts) + (
-        ". Add --consent to exit with 3 when a rule is broken" if violations and not strict else "")
+        ". Add --consent to exit with 3" if (violations or no_intent) and not strict else "")
 
 
 def check_consent(intents: Optional[list] = None, withdrawals: Optional[list] = None, records: Optional[list] = None) -> dict:
@@ -570,6 +570,7 @@ PERIOD_RULES = {
     "P4": {"name": "period_totals", "text": "the totals are the sum of the current version of each payment dated in the period"},
     "P5": {"name": "period_chain", "text": "a statement names the statement of the period before by its payload hash"},
     "P6": {"name": "period_contiguous", "text": "each period starts the day after the one before ends: no gap and no overlap"},
+    "P7": {"name": "closed_by_a_closing_key", "text": "the statement is sealed by a key the company gave the closing role, which sealed no record dated in the period"},
 }
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 
@@ -682,6 +683,88 @@ def check_key_handover(row: dict, keys: dict) -> dict:
     return {"ok": v["ok"], "detail": "" if v["ok"] else "the handover is not the one sealed" if not v["hash_matches"] else "the earlier key's signature does not verify"}
 
 
+# A key the company gives one job (RFC 0003, proposed). The key row carries the grant, sealed by the company's key that
+# gives the role; the giving key stays the book's key. The only role so far is "closing": a closing key seals period
+# statements and nothing else.
+KEY_ROLE_SCHEMA = "luca.key-role/0.1"
+KEY_ROLES = ["closing"]
+
+
+def check_key_role(row: dict, keys: dict) -> dict:
+    """A key row that carries a grant of a role, sealed by the key it names as giving it, found in keys (key_id -> row)."""
+    g = (row or {}).get("delegation") or {}
+    d, seal = g.get("payload"), g.get("seal")
+    if not d or not seal:
+        return {"ok": False, "detail": "no role is given to this key"}
+    if d.get("schema") != KEY_ROLE_SCHEMA:
+        return {"ok": False, "detail": f"the grant's schema is not {KEY_ROLE_SCHEMA}"}
+    if d.get("role") not in KEY_ROLES:
+        return {"ok": False, "detail": f"the role {d.get('role')} is not one of {', '.join(KEY_ROLES)}"}
+    if d.get("to") != row.get("key_id") or d.get("to_public_pem") != row.get("public_pem") or key_id_for(row["public_pem"]) != row["key_id"]:
+        return {"ok": False, "detail": "the grant does not name this key"}
+    s = normalize_seal(seal)
+    if s["key_id"] != d.get("from") or d.get("from") == d.get("to"):
+        return {"ok": False, "detail": "the grant is not sealed by the key it names as giving the role"}
+    prev = keys.get(d["from"])
+    if not prev:
+        return {"ok": False, "detail": f"key {d['from']} is not in the list of keys"}
+    if prev.get("delegation"):
+        return {"ok": False, "detail": f"key {d['from']} has a role of its own and cannot give one"}
+    v = verify_seal(d, s, prev["public_pem"], prev.get("algorithm") or s["algorithm"])
+    return {"ok": v["ok"], "detail": "" if v["ok"] else "the grant is not the one sealed" if not v["hash_matches"] else "the giving key's signature does not verify"}
+
+
+def key_role_of(key_id: str, keys) -> str:
+    """"closing" where a valid grant gives it, "records" for every other key."""
+    m = keys if isinstance(keys, dict) else {k["key_id"]: k for k in (keys or [])}
+    k = m.get(key_id)
+    return k["delegation"]["payload"]["role"] if k and k.get("delegation") and check_key_role(k, m)["ok"] else "records"
+
+
+def check_closing(keys: Optional[list] = None, statements: Optional[list] = None, records: Optional[list] = None, others: Optional[list] = None) -> dict:
+    """Who closed each period (rule P7), and whether a closing key sealed anything other than a period statement.
+    findings: current statements (those no restatement replaced) not closed by a closing key, or closed by one that also
+    sealed a record dated in the period.
+    misused: anything a closing key sealed other than a period statement; a checker fails the package for each."""
+    m = {k["key_id"]: k for k in (keys or [])}
+    def by(seal):
+        return normalize_seal(seal or {}).get("key_id")
+    findings, misused = [], []
+    for r in records or []:
+        if key_role_of(by(r.get("seal")), m) == "closing":
+            misused.append({"key_id": by(r.get("seal")), "what": f"record {(r.get('payload') or {}).get('record_id')}"})
+    for o in others or []:
+        if key_role_of(by(o.get("seal")), m) == "closing":
+            misused.append({"key_id": by(o.get("seal")), "what": o["what"]})
+    name = PERIOD_RULES["P7"]["name"]
+    # A statement a restatement replaced is history: P7 applies to the statements no other statement replaces.
+    replaced = {(e.get("payload") or {}).get("supersedes") for e in statements or [] if (e.get("payload") or {}).get("supersedes")}
+    for e in statements or []:
+        kid, p = by(e.get("seal")), e.get("payload") or {}
+        if payload_sha256(p) in replaced:
+            continue
+        here = [r for r in records or [] if by(r.get("seal")) == kid and isinstance((r.get("payload") or {}).get("settled_on"), str)
+                and p.get("from") <= r["payload"]["settled_on"] <= p.get("to")] if isinstance(p.get("from"), str) and isinstance(p.get("to"), str) else []
+        if key_role_of(kid, m) != "closing":
+            findings.append({"rule": "P7", "name": name, "from": p.get("from"), "to": p.get("to"), "key_id": kid,
+                             "detail": f"sealed by key {kid}, which the company did not give the closing role"})
+        elif here:
+            findings.append({"rule": "P7", "name": name, "from": p.get("from"), "to": p.get("to"), "key_id": kid,
+                             "detail": f"sealed by key {kid}, which also sealed {len(here)} record{'' if len(here) == 1 else 's'} dated in the period"})
+    return {"ok": not findings and not misused, "findings": findings, "misused": misused}
+
+
+def period_summary(periods: Optional[dict], strict: bool = False) -> Optional[str]:
+    """The last line a checker prints about period statements, or None when the package holds none."""
+    periods = periods or {}
+    n, findings = periods.get("statements") or 0, periods.get("findings") or []
+    if not n:
+        return None
+    if not findings:
+        return "Period statements (RFC 0003, proposed): " + ("closed" if n == 1 else f"all {n} closed") + " by a closing key"
+    return f"Period statements (RFC 0003, proposed): {len(findings)} of {n} not closed by a closing key (rule P7)" + ("" if strict else ". Add --consent to exit with 3")
+
+
 PACKAGE_FILES = ["manifest.json", "keys.jsonl", "intents.jsonl", "cancellations.jsonl", "checks.jsonl", "records.jsonl", "labels.jsonl",
                  "buyer-intents.jsonl", "dispute.json", "summary.txt", "period.json", "periods.jsonl"]
 DISPUTE_SCHEMA = "luca.dispute-pack/0.1"
@@ -706,7 +789,8 @@ def check_record_set(payloads: list) -> dict:
     return {"ok": not problems, "problems": problems}
 
 
-def verify_package(read: Callable[[str], Optional[bytes]], expected_keys: Optional[list] = None, buyer_keys: Optional[list] = None) -> dict:
+def verify_package(read: Callable[[str], Optional[bytes]], expected_keys: Optional[list] = None, buyer_keys: Optional[list] = None,
+                   closing_keys: Optional[list] = None) -> dict:
     """Every check of a package (section 8). Without expected_keys the result shows the package is consistent with the
     keys it carries (trust "consistency-only"). With the company's public keys or key IDs, every seal must be by one
     of them or by a key one of them handed over to (trust "expected-key"); any other signer fails."""
@@ -751,6 +835,16 @@ def verify_package(read: Callable[[str], Optional[bytes]], expected_keys: Option
         if c["ok"]:
             good_handover.add(k["key_id"])
         check(f"key {k['key_id']} was handed over by key {(k['rotation'].get('payload') or {}).get('from')}, which sealed the handover", c["ok"], c["detail"])
+    # A key given a role by the company's key carries the grant, sealed by the giving key (RFC 0003).
+    good_grant = set()
+    for k in keys.values():
+        if not k.get("delegation"):
+            continue
+        c = check_key_role(k, keys)
+        if c["ok"]:
+            good_grant.add(k["key_id"])
+        g = k["delegation"].get("payload") or {}
+        check(f"key {k['key_id']} was given the {g.get('role')} role by key {g.get('from')}, which sealed the grant", c["ok"], c["detail"])
     mb = get("manifest.json")
     if kind == "package" and check("manifest.json is present", bool(mb)):
         m = json.loads(mb.decode("utf-8"))
@@ -838,6 +932,24 @@ def verify_package(read: Callable[[str], Optional[bytes]], expected_keys: Option
     prev = ((current or {}).get("period") or {}).get("previous")
     if prev and not any(payload_sha256(e.get("payload") or {}) == prev.get("sha256") for e in statements):
         check("the statement before this period is in periods.jsonl (rule P5)", False, f"previous {prev.get('sha256')}")
+    # Who closed each period (rule P7). A closing key seals period statements and nothing else; anything else it sealed
+    # fails the package. A statement sealed by another key is reported: the book may hold it.
+    all_statements = statements + ([{"payload": current.get("period"), "seal": current.get("seal")}] if current else [])
+    manifest_row = json.loads(mb.decode("utf-8")) if mb else None
+    others = ([{"what": f"intent {(i.get('payload') or {}).get('intent_id')}", "seal": i.get("seal")} for i in intents]
+              + [{"what": f"withdrawal of intent {(w.get('payload') or {}).get('intent_id')}", "seal": w.get("seal")} for w in jsonl("cancellations.jsonl")]
+              + [{"what": f"pre-payment check {(c.get('payload') or {}).get('id')}", "seal": c.get("seal")} for c in jsonl("checks.jsonl")]
+              + ([{"what": "the manifest", "seal": manifest_row["seal"]}] if manifest_row and manifest_row.get("seal") else []))
+    closing = check_closing(list(keys.values()), all_statements, records, others)
+    for x in closing["misused"]:
+        check(f"{x['what']} is sealed by a key whose role lets it seal records (rule P7)", False, f"sealed by closing key {x['key_id']}, which seals only period statements")
+    closers = [k if isinstance(k, str) and _KEY_ID.fullmatch(k) else key_id_for(k) for k in (closing_keys or [])]
+    # With finance's key in hand, every statement in force must be sealed by it; one a restatement replaced is history.
+    replaced_all = {(e.get("payload") or {}).get("supersedes") for e in all_statements if (e.get("payload") or {}).get("supersedes")}
+    if closers:
+        for e in [x for x in all_statements if payload_sha256(x.get("payload") or {}) not in replaced_all]:
+            kid, ep = normalize_seal(e.get("seal") or {}).get("key_id"), e.get("payload") or {}
+            check(f"the statement for {ep.get('from')} to {ep.get('to')} is sealed by the closing key you gave", kid in closers, f"sealed by {kid}")
 
     # A merchant's records may name the buyer's own sealed intent (section 8.1). Each is sealed with the buyer's key,
     # which travels beside it, and is checked with that key alone; the buyer's keys never count as the company's.
@@ -893,13 +1005,18 @@ def verify_package(read: Callable[[str], Optional[bytes]], expected_keys: Option
                 if kid not in trusted and keys[kid]["rotation"]["payload"]["from"] in trusted:
                     trusted.add(kid)
                     grew = True
+            for kid in good_grant:
+                if kid not in trusted and keys[kid]["delegation"]["payload"]["from"] in trusted:
+                    trusted.add(kid)
+                    grew = True
         strangers = [k for k in signers if k not in trusted]
         trust = "expected-key" if check(f"every seal is by the company's expected key {' or '.join(expected)}, or a key it handed over to", not strangers,
                                         f"sealed by {', '.join(strangers)}, which the expected key did not hand over to" if strangers else "") else "untrusted"
     failed = sum(1 for r in results if not r["ok"])
     return {"kind": kind, "ok": failed == 0, "trust": trust, "signers": signers, "expected_keys": expected, "buyer_signers": buyer_signers,
             "passed": len(results) - failed, "failed": failed, "results": results,
-            "consent": {"ok": not consent["violations"], "violations": consent["violations"], "unverified": consent["unverified"], "no_intent": consent["no_intent"]}}
+            "consent": {"ok": not consent["violations"], "violations": consent["violations"], "unverified": consent["unverified"], "no_intent": consent["no_intent"]},
+            "periods": {"statements": sum(1 for x in all_statements if payload_sha256(x.get("payload") or {}) not in replaced_all), "findings": closing["findings"]}}
 
 
 # ---- the vectors -----------------------------------------------------------------------------------------
@@ -976,5 +1093,9 @@ def run_vectors(v: dict) -> dict:
     for c in v.get("period_chains", []):
         got = check_period_chain(c["periods"])
         same(f"period chain: {c['name']}", " ".join(sorted(x["rule"] for x in got["problems"])), " ".join(sorted(c["problems"])))
+    for c in v.get("closing_cases", []):
+        got = check_closing(c["keys"], c["statements"], c["records"], c.get("others", []))
+        same(f"closing: {c['name']}: periods not closed by a closing key", " ".join(sorted(f"{x['from']}..{x['to']}" for x in got["findings"])), " ".join(sorted(c["findings"])))
+        same(f"closing: {c['name']}: sealed by a closing key, other than a statement", " ".join(sorted(x["what"] for x in got["misused"])), " ".join(sorted(c["misused"])))
     failed = sum(1 for r in results if not r["ok"])
     return {"spec": v.get("spec"), "passed": len(results) - failed, "failed": failed, "results": results}

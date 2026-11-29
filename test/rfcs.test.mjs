@@ -175,3 +175,66 @@ b.export_period("2026-11-01", "2026-11-30", ${JSON.stringify(out)}, overwrite=Tr
     assert.ok(v.results.some((r) => r.ok && /rules P5 and P6/.test(r.what)));
   } finally { rmSync(dir, { recursive: true, force: true }); rmSync(out, { recursive: true, force: true }); }
 });
+
+test("a closing key: finance closes the month with a key the book's key gave the closing role (rule P7)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "spr-close-")), out = mkdtempSync(join(tmpdir(), "spr-close-out-"));
+  try {
+    const now = clock("2026-10-05T12:00:00Z");
+    const book = new SprBook({ dir, agentId: "agt_ops", entity: "Example Co", now });
+    book.seal({ rail: "stripe", source_id: "ch_1", amount_minor: 1200, currency: "USD" });
+    now.set("2026-11-02T09:00:00Z");
+    // The agent closes October with its own key: the statement is sealed, and the checker reports it under P7.
+    assert.equal(book.closePeriod("2026-10-01", "2026-10-31").closing_key, false);
+    book.exportPackage(out, { overwrite: true });
+    let v = L.verifyPackage(readDir(out), { expectedKeys: [book.keyId] });
+    assert.equal(v.ok, true, JSON.stringify(v.results.filter((r) => !r.ok)));
+    assert.deepEqual(v.periods.findings.map((x) => x.rule), ["P7"]);
+    let cli = spawnSync(process.execPath, [VERIFY, out, "--key", book.keyId], { encoding: "utf8" });
+    assert.equal(cli.status, 0, cli.stdout);
+    assert.match(cli.stdout, /NOT CLOSED BY A CLOSING KEY/);
+    assert.match(cli.stdout.trim().split("\n").pop(), /^Period statements \(RFC 0003, proposed\): 1 of 1 not closed by a closing key \(rule P7\)\. Add --consent/);
+    assert.equal(spawnSync(process.execPath, [VERIFY, out, "--key", book.keyId, "--consent"], { encoding: "utf8" }).status, 3);
+
+    // Finance's key is given the closing role; the agent's book never holds its private key.
+    const finance = generateKeyPairSync("ed25519");
+    const added = book.addClosingKey(L.publicKeyPemOf(finance.privateKey));
+    assert.equal(added.status, "added");
+    assert.equal(book.addClosingKey(L.publicKeyPemOf(finance.privateKey)).status, "unchanged");
+    assert.throws(() => book.addClosingKey(L.publicKeyPemOf(book.key)), /other than the book's own key/);
+    assert.throws(() => book.closePeriod("2026-10-01", "2026-10-31", { closingKey: generateKeyPairSync("ed25519").privateKey }), /has not been given the closing role/);
+    // The same records, closed again by finance: restated so the current statement is the closing key's.
+    const re = book.closePeriod("2026-10-01", "2026-10-31", { closingKey: finance.privateKey });
+    assert.deepEqual([re.status, re.closing_key, re.period.version], ["restated", true, 2]);
+    assert.equal(book.closePeriod("2026-10-01", "2026-10-31", { closingKey: finance.privateKey }).status, "unchanged");
+    book.exportPackage(out, { overwrite: true });
+    v = L.verifyPackage(readDir(out), { expectedKeys: [book.keyId] });
+    assert.equal(v.ok, true, JSON.stringify(v.results.filter((r) => !r.ok)));
+    assert.equal(v.trust, "expected-key");
+    assert.deepEqual(v.periods.findings, []);
+    assert.ok(v.results.some((r) => r.ok && /was given the closing role by key/.test(r.what)));
+    // The verifier holds finance's key, from finance: every statement must be sealed by it.
+    const fid = L.keyIdFor(finance.privateKey);
+    cli = spawnSync(process.execPath, [VERIFY, out, "--key", book.keyId, "--closing-key", fid], { encoding: "utf8" });
+    assert.equal(cli.status, 0, cli.stdout);
+    assert.match(cli.stdout.trim().split("\n").pop(), /^Period statements \(RFC 0003, proposed\): closed by a closing key/);
+    const other = L.keyIdFor(generateKeyPairSync("ed25519").privateKey);
+    assert.equal(spawnSync(process.execPath, [VERIFY, out, "--key", book.keyId, "--closing-key", other], { encoding: "utf8" }).status, 1);
+    // An exported period says whether it was closed by a closing key.
+    const pe = mkdtempSync(join(tmpdir(), "spr-close-pe-"));
+    try { assert.equal(book.exportPeriod("2026-10-01", "2026-10-31", pe, { overwrite: true }).closed_by_closing_key, true); }
+    finally { rmSync(pe, { recursive: true, force: true }); }
+  } finally { rmSync(dir, { recursive: true, force: true }); rmSync(out, { recursive: true, force: true }); }
+});
+
+test("with --consent, an outflow with no intent exits with 3", () => {
+  const dir = mkdtempSync(join(tmpdir(), "spr-nointent-")), out = mkdtempSync(join(tmpdir(), "spr-nointent-out-"));
+  try {
+    const book = new SprBook({ dir, agentId: "agt_ops", entity: "Example Co", now: clock("2026-11-02T10:00:00Z") });
+    book.seal({ rail: "x402", source_id: "0xbb01", amount_minor: 5000, currency: "USDC" });
+    book.exportPackage(out, { overwrite: true });
+    const plain = spawnSync(process.execPath, [VERIFY, out, "--key", book.keyId], { encoding: "utf8" });
+    assert.equal(plain.status, 0);
+    assert.match(plain.stdout, /1 outflow with no intent\. Add --consent to exit with 3/);
+    assert.equal(spawnSync(process.execPath, [VERIFY, out, "--key", book.keyId, "--consent"], { encoding: "utf8" }).status, 3);
+  } finally { rmSync(dir, { recursive: true, force: true }); rmSync(out, { recursive: true, force: true }); }
+});

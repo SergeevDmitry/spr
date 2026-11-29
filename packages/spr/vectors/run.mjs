@@ -89,5 +89,11 @@ export function runVectors(v) {
     const r = L.checkPeriodChain(c.periods);
     same(`period chain: ${c.name}`, r.problems.map((x) => x.rule).sort().join(" "), [...c.problems].sort().join(" "));
   }
+  // Who closed each period (rule P7): the periods not closed by a closing key, and anything else a closing key sealed.
+  for (const c of v.closing_cases ?? []) {
+    const r = L.checkClosing({ keys: c.keys, statements: c.statements, records: c.records, others: c.others ?? [] });
+    same(`closing: ${c.name}: periods not closed by a closing key`, r.findings.map((x) => `${x.from}..${x.to}`).sort().join(" "), [...c.findings].sort().join(" "));
+    same(`closing: ${c.name}: sealed by a closing key, other than a statement`, r.misused.map((x) => x.what).sort().join(" "), [...c.misused].sort().join(" "));
+  }
   return { spec: v.spec, passed: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length, results };
 }

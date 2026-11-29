@@ -255,6 +255,33 @@ export function checkKeyHandover(row, keys) {
   return { ok: v.ok, detail: v.ok ? "" : !v.hash_matches ? "the handover is not the one sealed" : "the earlier key's signature does not verify" };
 }
 
+// A key the company gives one job (RFC 0003, proposed). The key row carries the grant: { key_id, public_pem,
+// delegation: { payload, seal } }, where the payload names the company's key that gives the role (from), this key (to,
+// to_public_pem) and the role, and is sealed by the giving key. The giving key stays the book's key: a grant is not a
+// handover. The only role so far is "closing": a closing key seals period statements and nothing else.
+export const KEY_ROLE_SCHEMA = "luca.key-role/0.1";
+export const KEY_ROLES = ["closing"];
+export function checkKeyRole(row, keys) {
+  const d = row?.delegation?.payload, seal = row?.delegation?.seal;
+  if (!d || !seal) return { ok: false, detail: "no role is given to this key" };
+  if (d.schema !== KEY_ROLE_SCHEMA) return { ok: false, detail: `the grant's schema is not ${KEY_ROLE_SCHEMA}` };
+  if (!KEY_ROLES.includes(d.role)) return { ok: false, detail: `the role ${d.role} is not one of ${KEY_ROLES.join(", ")}` };
+  if (d.to !== row.key_id || d.to_public_pem !== row.public_pem || keyIdFor(row.public_pem) !== row.key_id) return { ok: false, detail: "the grant does not name this key" };
+  const s = normalizeSeal(seal);
+  if (s.key_id !== d.from || d.from === d.to) return { ok: false, detail: "the grant is not sealed by the key it names as giving the role" };
+  const prev = keys instanceof Map ? keys.get(d.from) : keys?.[d.from];
+  if (!prev) return { ok: false, detail: `key ${d.from} is not in the list of keys` };
+  if (prev.delegation) return { ok: false, detail: `key ${d.from} has a role of its own and cannot give one` };
+  const v = verifySeal(d, s, prev.public_pem, prev.algorithm ?? s.algorithm);
+  return { ok: v.ok, detail: v.ok ? "" : !v.hash_matches ? "the grant is not the one sealed" : "the giving key's signature does not verify" };
+}
+// The role of each key: "closing" where a valid grant gives it, "records" for every other key.
+export function keyRoleOf(keyId, keys) {
+  const map = keys instanceof Map ? keys : new Map((keys ?? []).map((k) => [k.key_id, k]));
+  const k = map.get(keyId);
+  return k?.delegation && checkKeyRole(k, map).ok ? k.delegation.payload.role : "records";
+}
+
 // ---- 5.1 consent rules a checker works out for itself (RFC 0002) ---------------------------------------
 // A record says whether its payment kept to its intent (consent.within_consent and consent.checks). A checker does
 // not take the record's word for it: from the sealed intents, withdrawals and records it works out each rule below,
@@ -347,7 +374,7 @@ export function consentSummary(consent, strict = false) {
   const other = unverified.filter((x) => !bare.has(x.record_id)).length;
   if (other) parts.push(plural(other, "rule unsettled", "rules unsettled"));
   return `Consent rules (RFC 0002, proposed): ${parts.join(", ")}` +
-    (violations.length && !strict ? ". Add --consent to exit with 3 when a rule is broken" : "");
+    ((violations.length || noIntent.length) && !strict ? ". Add --consent to exit with 3" : "");
 }
 export function checkConsent({ intents = [], withdrawals = [], records = [] } = {}) {
   const violations = [], misstated = [], unverified = [], noIntent = [];
@@ -445,7 +472,44 @@ export const PERIOD_RULES = {
   P4: { name: "period_totals", text: "the totals are the sum of the current version of each payment dated in the period" },
   P5: { name: "period_chain", text: "a statement names the statement of the period before by its payload hash" },
   P6: { name: "period_contiguous", text: "each period starts the day after the one before ends: no gap and no overlap" },
+  P7: { name: "closed_by_a_closing_key", text: "the statement is sealed by a key the company gave the closing role, which sealed no record dated in the period" },
 };
+
+// Who closed each period (rule P7), and whether a closing key sealed anything other than a period statement.
+//   keys:       the rows of keys.jsonl
+//   statements: [{ payload, seal }] period statements
+//   records:    [{ payload, seal }] records, every version
+//   others:     [{ what, seal }] anything else sealed in the package (intents, withdrawals, checks, the manifest)
+// findings: current statements (those no restatement replaced) not closed by a closing key, or closed by one that also
+//           sealed a record dated in the period.
+// misused:  anything a closing key sealed other than a period statement; a checker fails the package for each.
+export function checkClosing({ keys = [], statements = [], records = [], others = [] } = {}) {
+  const map = new Map(keys.map((k) => [k.key_id, k]));
+  const role = (id) => keyRoleOf(id, map);
+  const by = (seal) => normalizeSeal(seal ?? {}).key_id;
+  const findings = [], misused = [];
+  for (const r of records) if (role(by(r.seal)) === "closing") misused.push({ key_id: by(r.seal), what: `record ${r.payload?.record_id}` });
+  for (const o of others) if (role(by(o.seal)) === "closing") misused.push({ key_id: by(o.seal), what: o.what });
+  const name = PERIOD_RULES.P7.name;
+  // A statement a restatement replaced is history: P7 applies to the statements no other statement replaces.
+  const replaced = new Set(statements.map((e) => e.payload?.supersedes).filter(Boolean));
+  for (const e of statements) {
+    if (replaced.has(payloadSha256(e.payload ?? {}))) continue;
+    const id = by(e.seal), p = e.payload ?? {};
+    const here = records.filter((r) => by(r.seal) === id && typeof r.payload?.settled_on === "string" && r.payload.settled_on >= p.from && r.payload.settled_on <= p.to);
+    if (role(id) !== "closing") findings.push({ rule: "P7", name, from: p.from, to: p.to, key_id: id, detail: `sealed by key ${id}, which the company did not give the closing role` });
+    else if (here.length) findings.push({ rule: "P7", name, from: p.from, to: p.to, key_id: id, detail: `sealed by key ${id}, which also sealed ${here.length} record${here.length === 1 ? "" : "s"} dated in the period` });
+  }
+  return { ok: !findings.length && !misused.length, findings, misused };
+}
+// The last line a checker prints about period statements, or null when the package holds none.
+export function periodSummary(periods, strict = false) {
+  const { statements = 0, findings = [] } = periods ?? {};
+  if (!statements) return null;
+  if (!findings.length) return `Period statements (RFC 0003, proposed): ${statements === 1 ? "closed" : `all ${statements} closed`} by a closing key`;
+  return `Period statements (RFC 0003, proposed): ${findings.length} of ${statements} not closed by a closing key (rule P7)` +
+    (strict ? "" : ". Add --consent to exit with 3");
+}
 const nextDay = (d) => new Date(Date.parse(`${d}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
 export const recordsInPeriod = (payloads, from, to) => payloads.filter((p) => typeof p?.settled_on === "string" && p.settled_on >= from && p.settled_on <= to);
 
@@ -578,6 +642,14 @@ export function verifyPackage(read, opts = {}) {
     if (c.ok) goodHandover.add(k.key_id);
     check(`key ${k.key_id} was handed over by key ${k.rotation.payload?.from}, which sealed the handover`, c.ok, c.detail);
   }
+  // A key given a role by the company's key carries the grant, sealed by the giving key (RFC 0003).
+  const goodGrant = new Set();
+  for (const k of keys.values()) {
+    if (!k.delegation) continue;
+    const c = checkKeyRole(k, keys);
+    if (c.ok) goodGrant.add(k.key_id);
+    check(`key ${k.key_id} was given the ${k.delegation.payload?.role} role by key ${k.delegation.payload?.from}, which sealed the grant`, c.ok, c.detail);
+  }
   const manifestBytes = get("manifest.json");
   if (kind === "package" && check("manifest.json is present", Boolean(manifestBytes))) {
     const m = JSON.parse(manifestBytes.toString("utf8"));
@@ -664,6 +736,24 @@ export function verifyPackage(read, opts = {}) {
   }
   if (current?.period?.previous && !statements.some((e) => payloadSha256(e.payload ?? {}) === current.period.previous.sha256))
     check("the statement before this period is in periods.jsonl (rule P5)", false, `previous ${current.period.previous.sha256}`);
+  // Who closed each period (rule P7). A closing key seals period statements and nothing else; anything else it sealed
+  // fails the package. A statement sealed by another key is reported, as a broken consent rule is: the book may hold it.
+  const allStatements = [...statements, ...(current ? [{ payload: current.period, seal: current.seal }] : [])];
+  const manifestRow = manifestBytes ? JSON.parse(manifestBytes.toString("utf8")) : null;
+  const closing = checkClosing({ keys: [...keys.values()], statements: allStatements, records,
+    others: [...intents.map((i) => ({ what: `intent ${i.payload?.intent_id}`, seal: i.seal })),
+      ...jsonl("cancellations.jsonl").map((w) => ({ what: `withdrawal of intent ${w.payload?.intent_id}`, seal: w.seal })),
+      ...jsonl("checks.jsonl").map((c) => ({ what: `pre-payment check ${c.payload?.id}`, seal: c.seal })),
+      ...(manifestRow?.seal ? [{ what: "the manifest", seal: manifestRow.seal }] : [])] });
+  for (const m of closing.misused) check(`${m.what} is sealed by a key whose role lets it seal records (rule P7)`, false, `sealed by closing key ${m.key_id}, which seals only period statements`);
+  const closingKeys = (opts.closingKeys ?? []).map((k) => isKeyId(k) ? k : keyIdFor(k));
+  // With finance's key in hand, every statement in force must be sealed by it; one a restatement replaced is history.
+  const replacedAll = new Set(allStatements.map((e) => e.payload?.supersedes).filter(Boolean));
+  if (closingKeys.length)
+    for (const e of allStatements.filter((x) => !replacedAll.has(payloadSha256(x.payload ?? {})))) {
+      const id = normalizeSeal(e.seal ?? {}).key_id;
+      check(`the statement for ${e.payload?.from} to ${e.payload?.to} is sealed by the closing key you gave`, closingKeys.includes(id), `sealed by ${id}`);
+    }
 
   // A merchant's records may name the buyer's own sealed intent (section 8.1). Each is sealed with the buyer's key,
   // which travels beside it, and is checked with that key alone; the buyer's keys never count as the company's.
@@ -712,6 +802,7 @@ export function verifyPackage(read, opts = {}) {
     for (let grew = true; grew;) {
       grew = false;
       for (const id of goodHandover) if (!trusted.has(id) && trusted.has(keys.get(id).rotation.payload.from)) { trusted.add(id); grew = true; }
+      for (const id of goodGrant) if (!trusted.has(id) && trusted.has(keys.get(id).delegation.payload.from)) { trusted.add(id); grew = true; }
     }
     const strangers = [...signers].filter((id) => !trusted.has(id));
     trust = check(`every seal is by the company's expected key ${expected.join(" or ")}, or a key it handed over to`, strangers.length === 0,
@@ -720,5 +811,6 @@ export function verifyPackage(read, opts = {}) {
   const ok = results.every((r) => r.ok);
   return { kind, ok, trust, signers: [...signers], expected_keys: expected, buyer_signers: [...buyerSigners],
     passed: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length, results,
-    consent: { ok: consent.violations.length === 0, violations: consent.violations, unverified: consent.unverified, no_intent: consent.no_intent } };
+    consent: { ok: consent.violations.length === 0, violations: consent.violations, unverified: consent.unverified, no_intent: consent.no_intent },
+    periods: { statements: allStatements.filter((x) => !replacedAll.has(payloadSha256(x.payload ?? {}))).length, findings: closing.findings } };
 }
