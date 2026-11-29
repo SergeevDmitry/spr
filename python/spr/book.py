@@ -27,11 +27,11 @@ from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from . import format as L
 
-SDK_PRODUCER = {"name": "spr-sdk-python", "version": "0.2.0"}
+SDK_PRODUCER = {"name": "spr-sdk-python", "version": "0.3.0"}
 RECORD_SCHEMA = "luca.record/0.7"
 INTENT_SCHEMA = "luca.intent/0.1"
 CLOCK_SKEW = timedelta(minutes=2)
-FILES = ["keys.jsonl", "intents.jsonl", "cancellations.jsonl", "checks.jsonl", "records.jsonl", "labels.jsonl", "buyer-intents.jsonl"]
+FILES = ["keys.jsonl", "intents.jsonl", "cancellations.jsonl", "checks.jsonl", "records.jsonl", "labels.jsonl", "buyer-intents.jsonl", "periods.jsonl"]
 # One writer at a time: each write takes book.lock, reads what other processes appended since, writes, and lets go.
 LOCK_WAIT = 10.0
 LOCK_STALE = 30.0
@@ -402,6 +402,7 @@ class SprBook:
         self.labels = []
         self.approved_checks = []  # pre-payment checks that approved, for the duplicate check
         self.buyer_intents = {}  # payload hash -> {intent, key}: buyers' own sealed intents, kept by a merchant
+        self.periods = []  # sealed period statements, every version (RFC 0003)
 
     def _refresh(self):
         for n in FILES:
@@ -445,6 +446,8 @@ class SprBook:
             self.approved_checks.append(row["payload"])
         elif name == "buyer-intents.jsonl":
             self.buyer_intents[L.normalize_seal(row["intent"]["seal"])["payload_sha256"]] = row
+        elif name == "periods.jsonl":
+            self.periods.append(row)
 
     def _locked(self, fn):
         if self._depth > 0:
@@ -1074,6 +1077,88 @@ class SprBook:
                 f.write(text)
         check = verify_folder(out_dir, expected_keys=[self.key_id])
         return {"folder": out_dir, "files": list(files), "verified": check["ok"], "passed": check["passed"], "failed": check["failed"], "summary": files["summary.txt"]}
+
+    # ---- period statements (SPR RFC 0003, proposed) ----
+    def _live_periods(self) -> list:
+        replaced = {r["payload"].get("supersedes") for r in self.periods if r["payload"].get("supersedes")}
+        return sorted((r for r in self.periods if r["seal"]["payload_sha256"] not in replaced), key=lambda r: r["payload"]["from"])
+
+    def close_period(self, start: str, end: str, reason: Optional[str] = None) -> dict:
+        """Closes an accounting period: seals a statement of every record dated in it (how many, their Merkle root and the
+        totals by currency and direction), naming the statement of the period before. Periods close in order, with no gap.
+        A record dated in a closed period and sealed after it closed makes the statement out of date: closing the period
+        again with a reason seals a restated version that names the one it replaces."""
+        def run():
+            day = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+            if not isinstance(start, str) or not isinstance(end, str) or not day.match(start) or not day.match(end) or start > end:
+                raise ValueError("Give the period as two dates, YYYY-MM-DD, the first on or before the second")
+            live, records = self._live_periods(), [r["payload"] for r in self.records]
+            same = next((r for r in live if r["payload"]["from"] == start and r["payload"]["to"] == end), None)
+            base = dict(entity=self.entity, start=start, end=end, time_zone=self.time_zone, records=records, closed_at=_iso(self._now()), producer=self.producer)
+            if same:
+                fresh = L.build_period(**base)
+                if fresh["records"]["root"] == same["payload"]["records"]["root"] and L.canonicalize(fresh["totals"]) == L.canonicalize(same["payload"]["totals"]):
+                    return {"status": "unchanged", "period": same["payload"], "seal": same["seal"]}
+                why = reason.strip() if isinstance(reason, str) else ""
+                if not why:
+                    return {"status": "changed", "sealed": False, "period": same["payload"],
+                            "how": f"Records dated {start} to {end} changed after the period closed (now {fresh['records']['count']}, the statement counts "
+                                   f"{same['payload']['records']['count']}). To seal a restated statement, call again with reason."}
+                payload = {**L.build_period(**base, supersedes=same["payload"]), "previous": same["payload"].get("previous"), "reason": why}
+            else:
+                overlap = next((r for r in live if r["payload"]["from"] <= end and r["payload"]["to"] >= start), None)
+                if overlap:
+                    raise ValueError(f"{start} to {end} overlaps the closed period {overlap['payload']['from']} to {overlap['payload']['to']}")
+                last = live[-1] if live else None
+                if last and start < last["payload"]["from"]:
+                    raise ValueError(f"Periods close in order; {last['payload']['from']} to {last['payload']['to']} is already closed")
+                nxt = L._next_day(last["payload"]["to"]) if last else None
+                if last and start != nxt:
+                    raise ValueError(f"The next period starts {nxt}, the day after {last['payload']['to']}; a gap would leave records outside every statement")
+                payload = L.build_period(**base, previous=last["payload"] if last else None)
+            row = self._seal_row(payload)
+            self._append("periods.jsonl", row)
+            return {"status": "restated" if payload["version"] > 1 else "closed", "period": payload, "seal": row["seal"]}
+        return self._locked(run)
+
+    def period_pack_files(self, start: str, end: str) -> dict:
+        """A package for one closed period: every version of each record dated in it, the intents and withdrawals they
+        name, the statements before it (periods.jsonl) and its own statement (period.json), under a sealed manifest."""
+        def build():
+            cur = next((r for r in self._live_periods() if r["payload"]["from"] == start and r["payload"]["to"] == end), None)
+            if not cur:
+                raise KeyError(f"The period {start} to {end} is not closed; close it first (close_period)")
+            inside = [r for r in self.records if isinstance(r["payload"].get("settled_on"), str) and start <= r["payload"]["settled_on"] <= end]
+            files = {"keys.jsonl": "".join(_line(k) for k in self.keyring.values())}
+            ids = list(dict.fromkeys((r["payload"].get("intent") or {}).get("intent_id") for r in inside if (r["payload"].get("intent") or {}).get("intent_id")))
+            intents = [self.intents[i] for i in ids if i in self.intents]
+            if intents:
+                files["intents.jsonl"] = "".join(_line(i) for i in intents)
+            cancels = [self.cancellations[i] for i in ids if i in self.cancellations]
+            if cancels:
+                files["cancellations.jsonl"] = "".join(_line(c) for c in cancels)
+            files["records.jsonl"] = "".join(_line(r) for r in inside)
+            before = [r for r in self.periods if r["payload"]["to"] < start]
+            if before:
+                files["periods.jsonl"] = "".join(_line(r) for r in before)
+            files["period.json"] = json.dumps({"period": cur["payload"], "seal": cur["seal"]}, indent=2, ensure_ascii=False) + "\n"
+            return self._seal_package(files)
+        return self._locked(build)
+
+    def export_period(self, start: str, end: str, out_dir: str, overwrite: bool = False) -> dict:
+        """A package for one closed period, written to a folder of its own and checked with the book's key."""
+        if os.path.realpath(out_dir) == os.path.realpath(self.dir):
+            raise ValueError("Export to a folder of its own, outside the book's folder, which holds the private key")
+        if os.path.isdir(out_dir) and not overwrite and any(os.path.exists(os.path.join(out_dir, n)) for n in L.PACKAGE_FILES):
+            raise ValueError(f"{out_dir} already holds an export; choose another folder, or pass overwrite=True to replace it")
+        files = self.period_pack_files(start, end)
+        os.makedirs(out_dir, exist_ok=True)
+        for n, text in files.items():
+            with open(os.path.join(out_dir, n), "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+        check = verify_folder(out_dir, expected_keys=[self.key_id])
+        return {"folder": out_dir, "files": list(files), "verified": check["ok"], "passed": check["passed"], "failed": check["failed"],
+                "within_consent": check["consent"]["ok"]}
 
     # ---- Luca, the hosted service (optional) ----
     def send_to_luca(self, url: Optional[str] = None, api_key: Optional[str] = None, max_records: int = PART_MAX_RECORDS,

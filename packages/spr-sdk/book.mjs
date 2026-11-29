@@ -23,7 +23,7 @@ import { execFileSync } from "node:child_process";
 import { createPrivateKey, generateKeyPairSync, randomBytes } from "node:crypto";
 import * as L from "@luca-network/spr";
 
-export const SDK_PRODUCER = { name: "spr-sdk", version: "0.2.0" };
+export const SDK_PRODUCER = { name: "spr-sdk", version: "0.3.0" };
 const RECORD_SCHEMA = "luca.record/0.7";   // SPR section 6; the hosted service seals the same schema
 const INTENT_SCHEMA = "luca.intent/0.1";
 const CLOCK_SKEW_MS = 2 * 60_000;
@@ -49,7 +49,7 @@ function durationMs(s) {
   return ((Number(m[1] ?? 0) * 24 + Number(m[2] ?? 0)) * 60 + Number(m[3] ?? 0)) * 60_000;
 }
 
-const FILES = ["keys.jsonl", "intents.jsonl", "cancellations.jsonl", "checks.jsonl", "records.jsonl", "labels.jsonl", "buyer-intents.jsonl"];
+const FILES = ["keys.jsonl", "intents.jsonl", "cancellations.jsonl", "checks.jsonl", "records.jsonl", "labels.jsonl", "buyer-intents.jsonl", "periods.jsonl"];
 // One writer at a time: a book's folder may be opened by several processes (an MCP server and a script, an agent
 // run twice). Each write takes book.lock, reads what the others appended since, writes, and lets go.
 const LOCK_WAIT_MS = 10_000;
@@ -339,6 +339,7 @@ export class SprBook {
     this.labels = [];
     this.approvedChecks = [];       // pre-payment checks that approved, for the duplicate check
     this.buyerIntents = new Map();  // payload hash -> { intent, key }: buyers' own sealed intents, kept by a merchant
+    this.periods = [];              // sealed period statements, every version (RFC 0003)
   }
   refresh() {
     for (const n of FILES) {
@@ -363,6 +364,7 @@ export class SprBook {
     else if (name === "labels.jsonl") this.labels.push(row);
     else if (name === "checks.jsonl" && row.payload?.decision === "approve") this.approvedChecks.push(row.payload);
     else if (name === "buyer-intents.jsonl") this.buyerIntents.set(L.normalizeSeal(row.intent.seal).payload_sha256, row);
+    else if (name === "periods.jsonl") this.periods.push(row);
   }
   locked(fn) {
     if (this.lockDepth > 0) { this.lockDepth++; try { return fn(); } finally { this.lockDepth--; } }
@@ -756,6 +758,77 @@ export class SprBook {
     for (const [n, text] of Object.entries(files)) writeFileSync(join(outDir, n), text);
     const check = L.verifyPackage((n) => existsSync(join(outDir, n)) ? readFileSync(join(outDir, n)) : null, { expectedKeys: [this.keyId] });
     return { folder: outDir, files: Object.keys(files), verified: check.ok, passed: check.passed, failed: check.failed, summary: files["summary.txt"] };
+  }
+
+  // ---- period statements (SPR RFC 0003, proposed) ----
+  // Closes an accounting period: seals a statement of every record dated in it (how many, their Merkle root and the
+  // totals by currency and direction), naming the statement of the period before. Periods close in order, with no gap.
+  // A record dated in a closed period and sealed after it closed makes the statement out of date: closing the period
+  // again with a reason seals a restated version that names the one it replaces.
+  livePeriods() {
+    const replaced = new Set(this.periods.map((r) => r.payload.supersedes).filter(Boolean));
+    return this.periods.filter((r) => !replaced.has(r.seal.payload_sha256)).sort((a, b) => (a.payload.from < b.payload.from ? -1 : 1));
+  }
+  closePeriod(from, to, opts = {}) { return this.locked(() => this._closePeriod(from, to, opts)); }
+  _closePeriod(from, to, opts) {
+    const DAY = /^\d{4}-\d{2}-\d{2}$/;
+    if (!DAY.test(from ?? "") || !DAY.test(to ?? "") || from > to) throw new Error("Give the period as two dates, YYYY-MM-DD, the first on or before the second");
+    const live = this.livePeriods(), records = this.records.map((r) => r.payload);
+    const same = live.find((r) => r.payload.from === from && r.payload.to === to);
+    const base = { entity: this.cfg.entity, from, to, timeZone: this.cfg.timeZone, records, closedAt: iso(this.now()), producer: this.cfg.producer };
+    let payload;
+    if (same) {
+      const fresh = L.buildPeriod({ ...base, previous: null });
+      if (fresh.records.root === same.payload.records.root && L.canonicalize(fresh.totals) === L.canonicalize(same.payload.totals))
+        return { status: "unchanged", period: same.payload, seal: same.seal };
+      const reason = typeof opts.reason === "string" ? opts.reason.trim() : "";
+      if (!reason) return { status: "changed", sealed: false, period: same.payload,
+        how: `Records dated ${from} to ${to} changed after the period closed (now ${fresh.records.count}, the statement counts ${same.payload.records.count}). To seal a restated statement, call again with { reason }.` };
+      payload = { ...L.buildPeriod({ ...base, supersedes: same.payload }), previous: same.payload.previous, reason };
+    } else {
+      const overlap = live.find((r) => r.payload.from <= to && r.payload.to >= from);
+      if (overlap) throw new Error(`${from} to ${to} overlaps the closed period ${overlap.payload.from} to ${overlap.payload.to}`);
+      const last = live[live.length - 1];
+      if (last && from < last.payload.from) throw new Error(`Periods close in order; ${last.payload.from} to ${last.payload.to} is already closed`);
+      const next = last ? new Date(Date.parse(`${last.payload.to}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10) : null;
+      if (last && from !== next) throw new Error(`The next period starts ${next}, the day after ${last.payload.to}; a gap would leave records outside every statement`);
+      payload = L.buildPeriod({ ...base, previous: last?.payload ?? null });
+    }
+    const row = this.sealRow(payload);
+    this.append("periods.jsonl", row);
+    return { status: payload.version > 1 ? "restated" : "closed", period: payload, seal: row.seal };
+  }
+  // A package for one closed period: every version of each record dated in it, the intents and withdrawals they name,
+  // the statements before it (periods.jsonl) and its own statement (period.json), under a sealed manifest.
+  periodPackFiles(from, to) {
+    return this.locked(() => {
+      const cur = this.livePeriods().find((r) => r.payload.from === from && r.payload.to === to);
+      if (!cur) throw new Error(`The period ${from} to ${to} is not closed; close it first (closePeriod)`);
+      const line = (row) => JSON.stringify(row) + "\n";
+      const inside = this.records.filter((r) => typeof r.payload.settled_on === "string" && r.payload.settled_on >= from && r.payload.settled_on <= to);
+      const files = { "keys.jsonl": [...this.keyring.values()].map(line).join("") };
+      const ids = new Set(inside.map((r) => r.payload.intent?.intent_id).filter(Boolean));
+      const intents = [...ids].map((id) => this.intents.get(id)).filter(Boolean);
+      if (intents.length) files["intents.jsonl"] = intents.map(line).join("");
+      const cancels = [...ids].map((id) => this.cancellations.get(id)).filter(Boolean);
+      if (cancels.length) files["cancellations.jsonl"] = cancels.map(line).join("");
+      files["records.jsonl"] = inside.map(line).join("");
+      const before = this.periods.filter((r) => r.payload.to < from);
+      if (before.length) files["periods.jsonl"] = before.map(line).join("");
+      files["period.json"] = JSON.stringify({ period: cur.payload, seal: cur.seal }, null, 2) + "\n";
+      return this.sealPackage(files);
+    });
+  }
+  exportPeriod(from, to, outDir, opts = {}) {
+    const out = resolve(outDir);
+    if (out === resolve(this.dir)) throw new Error("Export to a folder of its own, outside the book's folder, which holds the private key");
+    if (existsSync(out) && !opts.overwrite && L.PACKAGE_FILES.some((n) => existsSync(join(out, n))))
+      throw new Error(`${outDir} already holds an export; choose another folder, or pass overwrite: true to replace it`);
+    const files = this.periodPackFiles(from, to);
+    mkdirSync(outDir, { recursive: true });
+    for (const [n, text] of Object.entries(files)) writeFileSync(join(outDir, n), text);
+    const check = L.verifyPackage((n) => existsSync(join(outDir, n)) ? readFileSync(join(outDir, n)) : null, { expectedKeys: [this.keyId] });
+    return { folder: outDir, files: Object.keys(files), verified: check.ok, passed: check.passed, failed: check.failed, within_consent: check.consent.ok };
   }
 
   // ---- the label (SPR section 7) ----

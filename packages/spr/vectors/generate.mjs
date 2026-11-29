@@ -129,6 +129,92 @@ const record_sets = [
   { name: "two version 1 records of one payment", records: [v1, { ...v1, record_id: "LR-X402-FFFFFFFFFF-v1" }], ok: false },
 ];
 
+// Consent rules (SPEC section 5.1, RFC 0002). Each case is a set of sealed payloads; a checker works out the rules
+// itself and must give the same violations, misstatements and unverified rules, each by its rule ID.
+const ci = { schema: "luca.intent/0.1", intent_id: "int_consent_000000000001", purpose: "Market data for the pricing model",
+  max_amount_minor: 300000, currency: "USDC", declared_at: "2026-10-21T17:00:00Z", expires_at: "2026-10-24T17:00:00Z",
+  payee: { scheme: "wallet", value: "0xAbC0000000000000000000000000000000000001" },
+  mandate: { id: "mdt_research", valid_from: "2026-10-01T00:00:00Z", valid_until: "2026-10-31T23:59:59Z" } };
+const ciHash = L.payloadSha256(ci);
+const cRec = (n, over = {}) => {
+  const base = { schema: "luca.record/0.7", record_id: `LR-X402-C0000000${String(n).padStart(2, "0")}-v1`, version: 1, supersedes: null,
+    entity: "Example Co", rail: "x402", direction: "outflow", source: { id: `0xc0${String(n).padStart(62, "0")}` }, state: "cleared",
+    amount_minor: 100000, currency: "USDC", occurred_at: "2026-10-22T10:00:00Z", settled_on: "2026-10-22",
+    counterparty_ref: { type: "organization", identifier: { scheme: "wallet", value: "0xabc0000000000000000000000000000000000001" } },
+    intent: { intent_id: ci.intent_id, payload_sha256: ciHash } };
+  const p = { ...base, ...over };
+  const nonce = L.intentNonce(ciHash, 0);
+  const consent = over.consent === undefined ? { intent_id: ci.intent_id, within_consent: true,
+    checks: [{ check: "declared_before_payment", ok: true }, { check: "before_intent_expiry", ok: true }, { check: "within_intent_cap", ok: true }],
+    binding: { scheme: L.INTENT_NONCE_SCHEME, status: "not_applicable", nonce: null, expected: nonce, seq: 0 } } : over.consent;
+  return { ...p, consent };
+};
+const honest = (p) => {
+  // The consent a truthful producer seals for p: each claimed check as it really is.
+  const r = L.checkConsent({ intents: [ci], records: [{ ...p, consent: { checks: [] } }] });
+  const broken = new Set(r.violations.filter((v) => v.record_id === p.record_id).map((v) => v.rule));
+  const checks = [["declared_before_payment", "C1"], ["before_intent_expiry", "C2"], ["within_intent_cap", "C4"]].map(([check, id]) => ({ check, ok: !broken.has(id) }));
+  return { ...p, consent: { ...p.consent, within_consent: checks.every((c) => c.ok), checks } };
+};
+const bound = (p, seq = 0) => ({ ...p, consent: { ...p.consent, binding: { scheme: L.INTENT_NONCE_SCHEME, status: "bound", nonce: L.intentNonce(ciHash, seq), expected: L.intentNonce(ciHash, seq), seq } } });
+const withdrawal = { schema: "luca.intent-cancellation/0.1", intent_id: ci.intent_id, intent_payload_sha256: ciHash, reason: "Supplier changed", cancelled_at: "2026-10-22T09:00:00Z" };
+const v = (rule, record_id) => ({ rule, record_id });
+const consent_cases = [
+  { name: "a payment inside its intent", intents: [ci], records: [cRec(1)], violations: [], misstated: [], unverified: [] },
+  { name: "paid before the intent was declared", intents: [ci], records: [honest(cRec(2, { occurred_at: "2026-10-21T16:50:00Z", settled_on: "2026-10-21" }))], violations: [v("C1", cRec(2).record_id)], misstated: [], unverified: [] },
+  { name: "paid within the 120 seconds of clock difference before the intent", intents: [ci], records: [cRec(3, { occurred_at: "2026-10-21T16:59:00Z", settled_on: "2026-10-21" })], violations: [], misstated: [], unverified: [] },
+  { name: "paid after the intent expired", intents: [ci], records: [honest(cRec(4, { occurred_at: "2026-10-25T10:00:00Z", settled_on: "2026-10-25" }))], violations: [v("C2", cRec(4).record_id)], misstated: [], unverified: [] },
+  { name: "paid after the intent was withdrawn", intents: [ci], withdrawals: [withdrawal], records: [{ ...cRec(5), consent: { ...cRec(5).consent, within_consent: false, checks: [...cRec(5).consent.checks, { check: "not_withdrawn", ok: false }] } }], violations: [v("C3", cRec(5).record_id)], misstated: [], unverified: [] },
+  { name: "over the cap", intents: [ci], records: [honest(cRec(6, { amount_minor: 300001 }))], violations: [v("C4", cRec(6).record_id)], misstated: [], unverified: [] },
+  { name: "paid in a currency other than the cap's", intents: [ci], records: [honest(cRec(7, { currency: "EURC" }))], violations: [v("C4", cRec(7).record_id)], misstated: [], unverified: [] },
+  { name: "paid to a payee the intent did not name", intents: [ci], records: [cRec(8, { counterparty_ref: { type: "organization", identifier: { scheme: "wallet", value: "0xdead000000000000000000000000000000000002" } } })], violations: [v("C5", cRec(8).record_id)], misstated: [], unverified: [] },
+  { name: "the intent's payee written in other letter case", intents: [ci], records: [cRec(9, { counterparty_ref: { type: "organization", identifier: "wallet:0xABC0000000000000000000000000000000000001" } })], violations: [], misstated: [], unverified: [] },
+  { name: "one intent nonce bound to two payments (a replayed intent)", intents: [ci], records: [bound(cRec(10)), bound(cRec(11, { occurred_at: "2026-10-22T11:00:00Z" }))], violations: [v("C6", cRec(11).record_id)], misstated: [], unverified: [] },
+  { name: "two payments under one intent, each with its own sequence number", intents: [ci], records: [bound(cRec(12), 1), bound(cRec(13, { occurred_at: "2026-10-22T11:00:00Z" }), 2)], violations: [], misstated: [], unverified: [] },
+  { name: "payments under one intent that together exceed its cap", intents: [ci], records: [cRec(14, { amount_minor: 200000 }), cRec(15, { amount_minor: 150000, occurred_at: "2026-10-22T11:00:00Z" })], violations: [v("C7", cRec(15).record_id)], misstated: [], unverified: [] },
+  { name: "the same invoice from the same payee paid twice", intents: [ci], records: [cRec(16, { payment_refs: { invoice_ref: "INV-1042" } }), cRec(17, { payment_refs: { invoice_ref: "INV-1042" }, occurred_at: "2026-10-22T11:00:00Z" })], violations: [v("C8", cRec(17).record_id)], misstated: [], unverified: [] },
+  { name: "paid after the mandate ended", intents: [{ ...ci, mandate: { ...ci.mandate, valid_until: "2026-10-21T23:59:59Z" } }],
+    records: [{ ...cRec(18), intent: { intent_id: ci.intent_id, payload_sha256: L.payloadSha256({ ...ci, mandate: { ...ci.mandate, valid_until: "2026-10-21T23:59:59Z" } }) } }], violations: [v("C9", cRec(18).record_id)], misstated: [], unverified: [] },
+  { name: "one intent ID sealed with two contents (a duplicate intent)", intents: [ci, { ...ci, max_amount_minor: 900000 }], records: [], violations: [{ rule: "I1", intent_id: ci.intent_id }], misstated: [], unverified: [] },
+  { name: "marked bound with a nonce that is not the intent nonce", intents: [ci], records: [{ ...cRec(19), consent: { ...cRec(19).consent, binding: { scheme: L.INTENT_NONCE_SCHEME, status: "bound", nonce: `0x${"1".repeat(64)}`, expected: L.intentNonce(ciHash, 0), seq: 0 } } }], violations: [], misstated: [v("B1", cRec(19).record_id)], unverified: [] },
+  { name: "claims to be within the cap when it is over", intents: [ci], records: [cRec(20, { amount_minor: 450000 })], violations: [v("C4", cRec(20).record_id)], misstated: [v("M1", cRec(20).record_id), v("M1", cRec(20).record_id)], unverified: [] },
+  { name: "a payment with no time", intents: [ci], records: [cRec(21, { occurred_at: null })], violations: [], misstated: [], unverified: ["C1", "C2", "C3", "C9"].map((r) => v(r, cRec(21).record_id)) },
+  { name: "the intent names a payee and the record names none", intents: [ci], records: [cRec(22, { counterparty_ref: undefined })], violations: [], misstated: [], unverified: [v("C5", cRec(22).record_id)] },
+  { name: "a correction brings an over-cap payment inside the cap", intents: [ci],
+    records: [honest(cRec(23, { amount_minor: 350000 })), { ...cRec(23), record_id: "LR-X402-C000000023-v2", version: 2, supersedes: cRec(23).record_id }], violations: [], misstated: [], unverified: [] },
+];
+
+// Period statements (SPEC section 8.2, RFC 0003).
+const pr = (n, over = {}) => ({ schema: "luca.record/0.7", record_id: `LR-X402-P0000000${String(n).padStart(2, "0")}-v1`, version: 1, supersedes: null,
+  entity: "Example Co", rail: "x402", direction: "outflow", source: { id: `0xd0${String(n).padStart(62, "0")}` }, state: "cleared",
+  amount_minor: 10000 * n, currency: "USDC", occurred_at: `2026-10-${String(n).padStart(2, "0")}T12:00:00Z`, settled_on: `2026-10-${String(n).padStart(2, "0")}`, ...over });
+const octRecords = [pr(3), pr(9, { direction: "inflow" }), pr(17), pr(17, { record_id: "LR-X402-P000000017-v2", version: 2, supersedes: "LR-X402-P000000017-v1", amount_minor: 165000 })];
+const novRecord = pr(1, { record_id: "LR-X402-P0000000N1-v1", source: { id: `0xe0${"0".repeat(62)}` }, occurred_at: "2026-11-04T12:00:00Z", settled_on: "2026-11-04" });
+const oct = L.buildPeriod({ entity: "Example Co", from: "2026-10-01", to: "2026-10-31", records: [...octRecords, novRecord], closedAt: "2026-11-03T18:00:00Z", producer: "vectors" });
+const nov = L.buildPeriod({ entity: "Example Co", from: "2026-11-01", to: "2026-11-30", records: [...octRecords, novRecord], previous: oct, closedAt: "2026-12-02T18:00:00Z", producer: "vectors" });
+const late = pr(28, { record_id: "LR-X402-P000000028-v1" });
+const period_cases = [
+  { name: "every record dated in the period, and one from the next month left out", period: oct, records: [...octRecords, novRecord], problems: [] },
+  { name: "a record left out", period: oct, records: [octRecords[0], octRecords[2], octRecords[3]], problems: ["P3", "P4"] },
+  { name: "a record dated in the period added after it closed", period: oct, records: [...octRecords, late], problems: ["P3", "P4"] },
+  { name: "the same number of records, one swapped for another", period: oct, records: [octRecords[0], octRecords[1], octRecords[2], late], problems: ["P3", "P4"] },
+  { name: "totals that do not add up", period: { ...oct, totals: oct.totals.map((t) => ({ ...t, amount_minor: t.amount_minor + 1 })) }, records: octRecords, problems: ["P4"] },
+  { name: "a period that ends before it starts", period: { ...oct, from: "2026-10-31", to: "2026-10-01" }, records: octRecords, problems: ["P2"] },
+];
+const dec = L.buildPeriod({ entity: "Example Co", from: "2026-12-01", to: "2026-12-31", records: [], previous: nov, closedAt: "2027-01-04T18:00:00Z", producer: "vectors" });
+const decAfterGap = L.buildPeriod({ entity: "Example Co", from: "2026-12-05", to: "2026-12-31", records: [], previous: nov, closedAt: "2027-01-04T18:00:00Z", producer: "vectors" });
+const novOther = { ...nov, previous: { sha256: "0".repeat(64), to: "2026-10-31" } };
+const novOverlap = L.buildPeriod({ entity: "Example Co", from: "2026-10-25", to: "2026-11-30", records: [...octRecords, novRecord], previous: oct, closedAt: "2026-12-02T18:00:00Z", producer: "vectors" });
+const novRestated = L.buildPeriod({ entity: "Example Co", from: "2026-11-01", to: "2026-11-30", records: [...octRecords, novRecord], previous: oct, closedAt: "2026-12-09T18:00:00Z", producer: "vectors", supersedes: nov });
+const period_chains = [
+  { name: "October, November and December, each naming the one before", periods: [dec, oct, nov], problems: [] },
+  { name: "November names another statement for October", periods: [oct, novOther], problems: ["P5"] },
+  { name: "a gap between November and December", periods: [oct, nov, decAfterGap], problems: ["P6"] },
+  { name: "November starts before October ends", periods: [oct, novOverlap], problems: ["P6"] },
+  { name: "a restated November replaces the first", periods: [oct, nov, novRestated], problems: [] },
+  { name: "a restated November, with December naming the first November", periods: [oct, nov, novRestated, dec], problems: [] },
+];
+
 const out = {
   spec: L.SPEC_VERSION,
   note: "Generated by vectors/generate.mjs. Keys rfc8032_test1 and rfc8032_test2 are the published test keys 1 and 2 of RFC 8032, section 7.1, and the P-256 key is the test key of RFC 6979, appendix A.2.5: test keys, never used for real records.",
@@ -139,3 +225,14 @@ const out = {
 };
 writeFileSync(outPath, JSON.stringify(out, null, 2) + "\n");
 console.log("vectors.json written");
+
+// The vectors of changes still open for comment (RFC 0002, the consent rules; RFC 0003, period statements). They are
+// kept apart from vectors.json, which defines conformance to the draft, until each RFC is decided.
+const proposed = {
+  spec: L.SPEC_VERSION, rfcs: ["0002", "0003"],
+  note: "Proposed in RFC 0002 (consent rules a checker works out for itself) and RFC 0003 (period statements). Not yet part of conformance to the draft; generated by vectors/generate.mjs.",
+  keys: {}, canonical: [], canonical_rejects: [], seals: [], merkle: [], records_root: [], intent_nonce: [], jwk_thumbprints: [], labels: [], records: [], intents: [],
+  consent_rules: L.CONSENT_RULES, consent_cases, period_rules: L.PERIOD_RULES, period_cases, period_chains,
+};
+writeFileSync(join(dirname(outPath), "proposed.json"), JSON.stringify(proposed, null, 2) + "\n");
+console.log("proposed.json written");

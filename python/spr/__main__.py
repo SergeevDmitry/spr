@@ -1,9 +1,15 @@
-"""python -m spr <package folder> [--key <public key file or key ID>]... [--buyer-key <public key file or key ID>]... [--json]  |  python -m spr --vectors [<vectors.json>] [--json]
+"""python -m spr <package folder> [--key <public key file or key ID>]... [--buyer-key <public key file or key ID>]... [--consent] [--json]  |  python -m spr --vectors [--proposed] [<vectors.json>] [--json]
 
 Without --key the result shows the package is consistent with the keys it carries: anyone can make a consistent
 package with a key of their own. With the company's public key (from the company, not from the package), every seal
 must be by that key or a key it handed over to. With --buyer-key, every buyer's intent in a merchant's package must be
-sealed by that buyer key. With --vectors and no file, the vectors packed with this package run."""
+sealed by that buyer key. With --vectors and no file, the vectors packed with this package run; with --proposed, the
+vectors of RFCs still open for comment.
+
+The consent rules (RFC 0002) are worked out from the sealed facts, and every payment that breaks one is listed by rule ID.
+Exit code 0 when every check passes, 1 when a check fails, 2 when the command is wrong. With --consent, also 3 when the
+package is intact but a payment breaks a consent rule; without it, a broken rule is listed and the code stays 0, since a
+book may truthfully record a payment made outside its intent."""
 import json
 import os
 import re
@@ -26,7 +32,7 @@ while i < len(args):
         rest.append(args[i])
     i += 1
 if "--vectors" in args:
-    path = rest[0] if rest else os.path.join(os.path.dirname(__file__), "vectors.json")
+    path = rest[0] if rest else os.path.join(os.path.dirname(__file__), "proposed.json" if "--proposed" in args else "vectors.json")
     if not os.path.exists(path):
         print(f"No test vectors at {path}; give the path to a vectors.json")
         sys.exit(2)
@@ -60,4 +66,14 @@ else:
             " · verified against the company key you gave" if trust == "expected-key" else
             " · consistency only: these checks use the keys inside the package; pass --key with the company's public key to check whose it is")
     print(f"\n{out['passed']} passed, {out['failed']} failed{tail}")
-sys.exit(1 if out["failed"] else 0)
+    consent = out.get("consent")
+    if consent:
+        if consent["violations"] or consent["unverified"]:
+            print("\n  Consent rules (RFC 0002, proposed)")
+        for x in consent["violations"]:
+            print(f"  BREAKS     rule {x['rule']} ({x['name']}): {x.get('record_id') or 'intent ' + str(x.get('intent_id'))}\n        {x['detail']}")
+        for x in consent["unverified"]:
+            print(f"  UNSETTLED  rule {x['rule']} ({x['name']}): {x['record_id']}\n        {x['detail']}")
+        n = len(consent["violations"])
+        print(f"{n} payment rule{'' if n == 1 else 's'} broken" if n else "Every payment kept its consent rules")
+sys.exit(1 if out["failed"] else 3 if "--consent" in args and (out.get("consent") or {}).get("violations") else 0)

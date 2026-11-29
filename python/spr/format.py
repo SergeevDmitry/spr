@@ -345,6 +345,288 @@ def check_intent(p: Any) -> dict:
     return {"ok": not problems, "problems": problems}
 
 
+# ---- 5.1 consent rules a checker works out for itself (RFC 0002) ---------------------------------------
+# A record says whether its payment kept to its intent. A checker does not take the record's word for it: from the
+# sealed intents, withdrawals and records it works out each rule, reports every payment that breaks one, and fails any
+# record that claims a rule was kept when it was not. The same answers as the JavaScript library.
+CONSENT_SKEW_SECONDS = 120
+CONSENT_RULES = {
+    "C1": {"name": "declared_before_payment", "text": "the payment was made after its intent was declared (allowing 120 seconds of clock difference)"},
+    "C2": {"name": "before_intent_expiry", "text": "the payment was made before its intent expired"},
+    "C3": {"name": "not_withdrawn", "text": "the payment was made before any sealed withdrawal of its intent"},
+    "C4": {"name": "within_intent_cap", "text": "the payment is in the cap's currency and no more than the cap"},
+    "C5": {"name": "payee_matches_intent", "text": "where the intent names a payee, the payment went to that payee"},
+    "C6": {"name": "nonce_used_once", "text": "an intent nonce binds one payment only; a second payment bound to the same nonce is a replay"},
+    "C7": {"name": "within_intent_total", "text": "all the payments made under one intent add up to no more than its cap"},
+    "C8": {"name": "invoice_paid_once", "text": "one invoice from one payee is paid by one payment only"},
+    "C9": {"name": "within_mandate_period", "text": "where the intent names its mandate's dates, the payment was made inside them"},
+    "I1": {"name": "intent_id_unique", "text": "one intent ID is sealed with one content only"},
+    "B1": {"name": "bound_only_with_the_intent_nonce", "text": "a record says bound exactly when the nonce the rail recorded is the intent nonce"},
+    "M1": {"name": "claims_match_the_facts", "text": "a record that says a rule was kept, or that the payment was within consent, is right"},
+}
+_CLAIMED = {"declared_before_payment": "C1", "before_intent_expiry": "C2", "not_withdrawn": "C3", "within_intent_cap": "C4"}
+_HEX0X = re.compile(r"0x[0-9a-f]+", re.I)
+
+
+def payee_key(v) -> Optional[str]:
+    """One payee, however it is written: wallet addresses, domains and email addresses do not depend on case."""
+    if v is None or v == "":
+        return None
+    scheme = None
+    if isinstance(v, dict):
+        if not v.get("value"):
+            return None
+        scheme = str(v["scheme"]) if v.get("scheme") else None
+        value = str(v["value"])
+    else:
+        s, i = str(v), str(v).find(":")
+        if i > 0:
+            scheme, value = s[:i], s[i + 1:]
+        else:
+            value = s
+    sc = (scheme or "").lower()
+    val = value.strip().lower() if sc in ("wallet", "domain", "email") or _HEX0X.fullmatch(value) else value.strip()
+    return f"{sc}:{val}" if sc else val
+
+
+def _ms(s) -> Optional[float]:
+    """An ISO 8601 instant with its offset, in milliseconds since 1970, as JavaScript's Date.parse reads it."""
+    if not isinstance(s, str) or not _INSTANT.match(s):
+        return None
+    m = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(?::(\d{2})(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$", s)
+    frac = (m.group(3) or "")[1:]
+    text = f"{m.group(1)}:{m.group(2) or '00'}{('.' + (frac + '000000')[:6]) if frac else ''}{'+00:00' if m.group(4) == 'Z' else m.group(4)}"
+    from datetime import datetime
+    return datetime.fromisoformat(text).timestamp() * 1000
+
+
+def _iso_ms(ms: float) -> str:
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def current_versions(payloads: list) -> list:
+    """The versions no other version in the set replaces."""
+    replaced = {p.get("supersedes") for p in payloads if isinstance(p, dict) and p.get("supersedes")}
+    return [p for p in payloads if isinstance(p, dict) and p.get("record_id") not in replaced]
+
+
+def _payment_of(p) -> str:
+    return f"{p.get('entity')}|{p.get('rail')}|{(p.get('source') or {}).get('id')}"
+
+
+def _payment_rules(p, ip, withdrawals):
+    broken, unverified = [], []
+    t = _ms(p.get("occurred_at"))
+    def rule(i, ok, detail):
+        if not ok:
+            broken.append({"rule": i, "detail": detail})
+    if t is None:
+        for i in ("C1", "C2", "C3", "C9"):
+            unverified.append({"rule": i, "detail": "the record gives no time for the payment"})
+    else:
+        rule("C1", t + CONSENT_SKEW_SECONDS * 1000 >= _ms(ip.get("declared_at")), f"intent declared {ip.get('declared_at')}; paid {p.get('occurred_at')}")
+        rule("C2", t <= _ms(ip.get("expires_at")), f"intent expired {ip.get('expires_at')}; paid {p.get('occurred_at')}")
+        ws = sorted(x for x in (_ms(w.get("cancelled_at")) for w in withdrawals) if x is not None)
+        if ws:
+            rule("C3", t < ws[0], f"intent withdrawn {_iso_ms(ws[0])}; paid {p.get('occurred_at')}")
+        m = ip.get("mandate")
+        if isinstance(m, dict) and (m.get("valid_from") or m.get("valid_until")):
+            rule("C9", (not m.get("valid_from") or t >= _ms(m["valid_from"])) and (not m.get("valid_until") or t <= _ms(m["valid_until"])),
+                 f"mandate valid {m.get('valid_from') or 'any time'} to {m.get('valid_until') or 'no end'}; paid {p.get('occurred_at')}")
+    if ip.get("max_amount_minor") is not None:
+        comparable = not ip.get("currency") or ip.get("currency") == p.get("currency")
+        rule("C4", comparable and abs(p["amount_minor"]) <= ip["max_amount_minor"],
+             f"cap {ip['max_amount_minor']}; paid {abs(p['amount_minor'])} ({p.get('currency')} minor units)" if comparable
+             else f"paid in {p.get('currency')}; the cap is in {ip.get('currency')}")
+    if ip.get("payee"):
+        want, got = payee_key(ip["payee"]), payee_key((p.get("counterparty_ref") or {}).get("identifier"))
+        if got is None:
+            unverified.append({"rule": "C5", "detail": f"the intent names {want}; the record names no payee"})
+        else:
+            rule("C5", got == want, f"the intent names {want}; paid {got}")
+    return broken, unverified
+
+
+def check_consent(intents: Optional[list] = None, withdrawals: Optional[list] = None, records: Optional[list] = None) -> dict:
+    """The consent rules over sealed payloads: intents, withdrawals of intents and records (every version).
+    violations: payments (or intents) that break a rule; misstated: records that claim more than their facts show
+    (M1, B1); unverified: rules the facts in the set cannot settle. ok when there are no violations and no misstatements."""
+    intents, withdrawals, records = intents or [], withdrawals or [], records or []
+    violations, misstated, unverified = [], [], []
+    def named(x):
+        return {**x, "name": CONSENT_RULES[x["rule"]]["name"]}
+    by_id = {}
+    for ip in intents:
+        h, seen = payload_sha256(ip), by_id.get(ip.get("intent_id"))
+        if seen and seen != h:
+            violations.append(named({"rule": "I1", "intent_id": ip["intent_id"], "detail": f"intent {ip['intent_id']} is sealed with two different contents"}))
+        if not seen:
+            by_id[ip.get("intent_id")] = h
+    by_hash = {payload_sha256(ip): ip for ip in intents}
+    def intent_of(p):
+        h = (p.get("intent") or {}).get("payload_sha256")
+        return by_hash.get(h) if h else None
+    def withdrawals_of(ip):
+        h = payload_sha256(ip)
+        return [w for w in withdrawals if isinstance(w, dict) and (w.get("intent_payload_sha256") == h if w.get("intent_payload_sha256") else w.get("intent_id") == ip.get("intent_id"))]
+    for p in records:
+        if not isinstance(p, dict) or not (p.get("intent") or {}).get("intent_id"):
+            continue
+        ip = intent_of(p)
+        if not ip:
+            continue  # a record whose intent is missing fails the package check itself
+        b = (p.get("consent") or {}).get("binding") or {}
+        if b.get("nonce"):
+            expected = intent_nonce(payload_sha256(ip), b["seq"] if isinstance(b.get("seq"), int) and not isinstance(b.get("seq"), bool) else 0)
+            if (b.get("status") == "bound") != (str(b["nonce"]).lower() == expected):
+                misstated.append(named({"rule": "B1", "record_id": p["record_id"], "detail": f"says {b.get('status')} with nonce {b['nonce']}; the intent nonce is {expected}"}))
+        if p.get("direction") != "outflow" or not p.get("consent"):
+            continue
+        broken, _ = _payment_rules(p, ip, withdrawals_of(ip))
+        ids = {x["rule"] for x in broken}
+        for c in p["consent"].get("checks") or []:
+            i = _CLAIMED.get((c or {}).get("check"))
+            if i and c.get("ok") is True and i in ids:
+                d = next(x["detail"] for x in broken if x["rule"] == i)
+                misstated.append(named({"rule": "M1", "record_id": p["record_id"], "detail": f"claims {c['check']} ({i}) was kept; {d}"}))
+        hard = [x for x in broken if x["rule"] in _CLAIMED.values()]
+        if p["consent"].get("within_consent") is True and hard:
+            misstated.append(named({"rule": "M1", "record_id": p["record_id"], "detail": f"claims the payment was within consent; it breaks {', '.join(x['rule'] for x in hard)}"}))
+    cur = [p for p in current_versions(records) if p.get("direction") == "outflow"]
+    cur.sort(key=lambda p: (_ms(p.get("occurred_at")) or 0, p.get("record_id") or ""))
+    totals, nonces, invoices = {}, {}, {}
+    for p in cur:
+        ip = intent_of(p) if (p.get("intent") or {}).get("intent_id") else None
+        if ip:
+            broken, u = _payment_rules(p, ip, withdrawals_of(ip))
+            violations += [named({**x, "record_id": p["record_id"]}) for x in broken]
+            unverified += [named({**x, "record_id": p["record_id"]}) for x in u]
+            if ip.get("max_amount_minor") is not None and (not ip.get("currency") or ip.get("currency") == p.get("currency")):
+                h = payload_sha256(ip)
+                before = totals.get(h, 0)
+                after = before + abs(p["amount_minor"])
+                totals[h] = after
+                if before > 0 and after > ip["max_amount_minor"] and abs(p["amount_minor"]) <= ip["max_amount_minor"]:
+                    violations.append(named({"rule": "C7", "record_id": p["record_id"], "detail": f"cap {ip['max_amount_minor']}; this payment brings the total under intent {ip['intent_id']} to {after}"}))
+        b = (p.get("consent") or {}).get("binding") or {}
+        if b.get("status") == "bound" and b.get("nonce"):
+            n = str(b["nonce"]).lower()
+            first = nonces.get(n)
+            if first and first[0] != _payment_of(p):
+                violations.append(named({"rule": "C6", "record_id": p["record_id"], "detail": f"nonce {n} already bound payment {first[1]}"}))
+            elif not first:
+                nonces[n] = (_payment_of(p), p["record_id"])
+        inv = (p.get("payment_refs") or {}).get("invoice_ref")
+        inv = inv.strip() if isinstance(inv, str) else ""
+        if inv:
+            party = payee_key((p.get("counterparty_ref") or {}).get("identifier")) or (f"name:{p['counterparty']}" if p.get("counterparty") else "")
+            k = f"{party}|{inv}"
+            first = invoices.get(k)
+            if first and first[0] != _payment_of(p):
+                violations.append(named({"rule": "C8", "record_id": p["record_id"], "detail": f"invoice {inv} was already paid by {first[1]}"}))
+            elif not first:
+                invoices[k] = (_payment_of(p), p["record_id"])
+    return {"ok": not violations and not misstated, "violations": violations, "misstated": misstated, "unverified": unverified}
+
+
+# ---- 8.2 period statements (RFC 0003) --------------------------------------------------------------------
+PERIOD_SCHEMA = "luca.period/0.1"
+PERIOD_RULES = {
+    "P1": {"name": "period_sealed", "text": "the period statement is sealed with the company's key"},
+    "P2": {"name": "period_fields", "text": "the statement has its core fields, and the period ends on or after the day it starts"},
+    "P3": {"name": "period_records_complete", "text": "the records dated in the period are exactly the ones the statement counts: the same number and the same Merkle root"},
+    "P4": {"name": "period_totals", "text": "the totals are the sum of the current version of each payment dated in the period"},
+    "P5": {"name": "period_chain", "text": "a statement names the statement of the period before by its payload hash"},
+    "P6": {"name": "period_contiguous", "text": "each period starts the day after the one before ends: no gap and no overlap"},
+}
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+def _next_day(d: str) -> str:
+    from datetime import date, timedelta
+    return (date.fromisoformat(d) + timedelta(days=1)).isoformat()
+
+
+def records_in_period(payloads: list, start: str, end: str) -> list:
+    return [p for p in payloads if isinstance(p, dict) and isinstance(p.get("settled_on"), str) and start <= p["settled_on"] <= end]
+
+
+def period_totals(payloads: list) -> list:
+    """The current version of each payment, by currency and direction, sorted."""
+    t = {}
+    for p in current_versions(payloads):
+        k = (p.get("currency"), p.get("direction"))
+        x = t.setdefault(k, {"currency": p.get("currency"), "direction": p.get("direction"), "amount_minor": 0, "payments": 0})
+        x["amount_minor"] += p["amount_minor"]
+        x["payments"] += 1
+    return sorted(t.values(), key=lambda x: f"{x['currency']}{x['direction']}")
+
+
+def _records_root_of(payloads: list) -> str:
+    return records_root([{"id": p["record_id"], "payload_sha256": payload_sha256(p)} for p in payloads])
+
+
+def build_period(entity: str, start: str, end: str, records: list, closed_at: str, time_zone: str = "UTC",
+                 previous: Optional[dict] = None, producer=None, supersedes: Optional[dict] = None) -> dict:
+    """The statement for a period (start and end are dates), from every record payload of the book."""
+    inside = records_in_period(records, start, end)
+    return {
+        "schema": PERIOD_SCHEMA, "entity": entity, "from": start, "to": end, "time_zone": time_zone, "closed_at": closed_at,
+        "version": supersedes["version"] + 1 if supersedes else 1, "supersedes": payload_sha256(supersedes) if supersedes else None,
+        "records": {"count": len(inside), "root": _records_root_of(inside)},
+        "totals": period_totals(inside),
+        "previous": {"sha256": payload_sha256(previous), "to": previous["to"]} if previous else None,
+        "producer": producer,
+    }
+
+
+def check_period(period: Any, records: Optional[list] = None) -> dict:
+    """One statement against the records at hand (those dated in the period are compared)."""
+    problems = []
+    def fail(rule, detail):
+        problems.append({"rule": rule, "name": PERIOD_RULES[rule]["name"], "detail": detail})
+    p = period if isinstance(period, dict) else {}
+    recs, prev = p.get("records") if isinstance(p.get("records"), dict) else {}, p.get("previous")
+    fields_ok = (p.get("schema") == PERIOD_SCHEMA and _str(p.get("entity")) and isinstance(p.get("from"), str) and bool(_DATE.match(p["from"]))
+                 and isinstance(p.get("to"), str) and bool(_DATE.match(p["to"])) and p["from"] <= p["to"]
+                 and isinstance(p.get("closed_at"), str) and bool(_INSTANT.match(p["closed_at"])) and _safe_int(recs.get("count"))
+                 and isinstance(recs.get("root"), str) and bool(_HEX64.fullmatch(recs["root"])) and isinstance(p.get("totals"), list)
+                 and (prev is None or (isinstance(prev, dict) and isinstance(prev.get("sha256"), str) and bool(_HEX64.fullmatch(prev["sha256"]))
+                                       and isinstance(prev.get("to"), str) and bool(_DATE.match(prev["to"])))))
+    if not fields_ok:
+        fail("P2", "schema, entity, from, to (from on or before to), closed_at, records.count, records.root, totals and previous are required")
+        return {"ok": False, "problems": problems}
+    inside = records_in_period(records or [], p["from"], p["to"])
+    root = _records_root_of(inside)
+    if len(inside) != recs["count"] or root != recs["root"]:
+        fail("P3", f"the statement counts {recs['count']} records dated {p['from']} to {p['to']}; {len(inside)} are here" if len(inside) != recs["count"]
+             else f"the same number of records, but not the same records: root {root}, the statement's {recs['root']}")
+    totals = period_totals(inside)
+    if canonicalize(totals) != canonicalize(p["totals"]):
+        fail("P4", f"the records add up to {json.dumps(totals)}; the statement says {json.dumps(p['totals'])}")
+    return {"ok": not problems, "problems": problems}
+
+
+def check_period_chain(periods: Optional[list] = None) -> dict:
+    """A run of statements for one entity, in any order: each names a version of the one before by hash (P5), and the
+    periods follow on with no gap or overlap (P6). A statement replaced by a later version is left out of the run."""
+    periods = periods or []
+    problems = []
+    def fail(rule, detail):
+        problems.append({"rule": rule, "name": PERIOD_RULES[rule]["name"], "detail": detail})
+    replaced = {p.get("supersedes") for p in periods if p.get("supersedes")}
+    run = sorted((p for p in periods if payload_sha256(p) not in replaced), key=lambda p: p.get("from") or "")
+    for prev, cur in zip(run, run[1:]):
+        if cur.get("from") != _next_day(prev["to"]):
+            fail("P6", f"{cur.get('from')} to {cur.get('to')} overlaps {prev['from']} to {prev['to']}" if cur.get("from") <= prev["to"]
+                 else f"nothing covers {_next_day(prev['to'])} to the day before {cur.get('from')}")
+        versions = [payload_sha256(p) for p in periods if p.get("from") == prev.get("from") and p.get("to") == prev.get("to")]
+        if ((cur.get("previous") or {}).get("sha256")) not in versions:
+            fail("P5", f"the statement for {cur.get('from')} to {cur.get('to')} does not name the statement for {prev['from']} to {prev['to']}")
+    return {"ok": not problems, "problems": problems}
+
+
 # ---- 9. a package ----------------------------------------------------------------------------------------
 KEY_ROTATION_SCHEMA = "luca.key-rotation/0.1"
 
@@ -370,7 +652,7 @@ def check_key_handover(row: dict, keys: dict) -> dict:
 
 
 PACKAGE_FILES = ["manifest.json", "keys.jsonl", "intents.jsonl", "cancellations.jsonl", "checks.jsonl", "records.jsonl", "labels.jsonl",
-                 "buyer-intents.jsonl", "dispute.json", "summary.txt"]
+                 "buyer-intents.jsonl", "dispute.json", "summary.txt", "period.json", "periods.jsonl"]
 DISPUTE_SCHEMA = "luca.dispute-pack/0.1"
 _KEY_ID = re.compile(r"ed25519:[0-9a-f]{16}")
 
@@ -482,9 +764,49 @@ def verify_package(read: Callable[[str], Optional[bytes]], expected_keys: Option
             b = (p.get("consent") or {}).get("binding") or {}
             if i and b.get("nonce"):
                 expected = intent_nonce(normalize_seal(i["seal"])["payload_sha256"], b["seq"] if isinstance(b.get("seq"), int) else 0)
-                check(f"record {p['record_id']}: bound only when the nonce is the intent's fingerprint", (b.get("status") == "bound") == (b["nonce"].lower() == expected), f"expected {expected}")
+                check(f"record {p['record_id']}: bound only when the nonce is the intent's fingerprint (rule B1)", (b.get("status") == "bound") == (b["nonce"].lower() == expected), f"expected {expected}")
     rs = check_record_set([r.get("payload") or {} for r in records])
     check("no record ID holds two different records, and no payment has two records of one version", rs["ok"], "; ".join(rs["problems"]))
+
+    # RFC 0002: the consent rules, worked out from the sealed facts. A record that claims more than its facts show fails
+    # the package (M1; B1 is checked above). A payment that breaks a rule is reported in "consent".
+    consent = check_consent([i.get("payload") or {} for i in intents], [w.get("payload") or {} for w in jsonl("cancellations.jsonl")],
+                            [r.get("payload") or {} for r in records])
+    claims = [m for m in consent["misstated"] if m["rule"] == "M1"]
+    for m in claims:
+        check(f"record {m['record_id']} claims only what its facts show (rule M1)", False, m["detail"])
+    if not claims and any((r.get("payload") or {}).get("consent") for r in records):
+        check("every record's consent claims match the facts (rule M1)", True)
+
+    # RFC 0003: sealed statements of accounting periods. period.json is the statement for the period this package
+    # covers; periods.jsonl holds the statements before it (or, in an export of a whole book, every statement).
+    pb = get("period.json")
+    current = json.loads(pb.decode("utf-8")) if pb else None
+    statements = jsonl("periods.jsonl")
+    for e in statements + ([{"payload": current.get("period"), "seal": current.get("seal")}] if current else []):
+        ep = e.get("payload") or {}
+        ok, why = seal_ok(ep, e.get("seal"))
+        check(f"the statement for {ep.get('from')} to {ep.get('to')} is sealed (rule P1)", ok, why)
+    record_payloads = [r.get("payload") or {} for r in records]
+    whole_book = not current and not ((json.loads(mb.decode("utf-8")) if mb else {}).get("package") or {}).get("part")
+    replaced_statements = {(e.get("payload") or {}).get("supersedes") for e in statements if (e.get("payload") or {}).get("supersedes")}
+    to_check = [current.get("period") or {}] if current else [e.get("payload") or {} for e in statements if payload_sha256(e.get("payload") or {}) not in replaced_statements] if whole_book else []
+    for pp in to_check:
+        c = check_period(pp, record_payloads)
+        if c["ok"]:
+            check(f"period {pp.get('from')} to {pp.get('to')}: every record dated in it is here, and only those, and the totals add up (rules P2 to P4)", True)
+        for x in c["problems"]:
+            check(f"period {pp.get('from')} to {pp.get('to')}: rule {x['rule']}, {x['name']}", False, x["detail"])
+    every = [e.get("payload") or {} for e in statements] + ([current.get("period") or {}] if current else [])
+    if len(every) > 1:
+        ch = check_period_chain(every)
+        if ch["ok"]:
+            check("each period statement names the one before, with no gap or overlap (rules P5 and P6)", True)
+        for x in ch["problems"]:
+            check(f"period statements: rule {x['rule']}, {x['name']}", False, x["detail"])
+    prev = ((current or {}).get("period") or {}).get("previous")
+    if prev and not any(payload_sha256(e.get("payload") or {}) == prev.get("sha256") for e in statements):
+        check("the statement before this period is in periods.jsonl (rule P5)", False, f"previous {prev.get('sha256')}")
 
     # A merchant's records may name the buyer's own sealed intent (section 8.1). Each is sealed with the buyer's key,
     # which travels beside it, and is checked with that key alone; the buyer's keys never count as the company's.
@@ -545,7 +867,8 @@ def verify_package(read: Callable[[str], Optional[bytes]], expected_keys: Option
                                         f"sealed by {', '.join(strangers)}, which the expected key did not hand over to" if strangers else "") else "untrusted"
     failed = sum(1 for r in results if not r["ok"])
     return {"kind": kind, "ok": failed == 0, "trust": trust, "signers": signers, "expected_keys": expected, "buyer_signers": buyer_signers,
-            "passed": len(results) - failed, "failed": failed, "results": results}
+            "passed": len(results) - failed, "failed": failed, "results": results,
+            "consent": {"ok": not consent["violations"], "violations": consent["violations"], "unverified": consent["unverified"]}}
 
 
 # ---- the vectors -----------------------------------------------------------------------------------------
@@ -607,5 +930,18 @@ def run_vectors(v: dict) -> dict:
     for k in v.get("key_handovers", []):
         c = check_key_handover(k["key"], {x["key_id"]: x for x in k["keys"]})
         check(f"key handover: {k['name']}", c["ok"] == k["ok"], c["detail"] or "it passed")
+    def ids(xs):
+        return " ".join(sorted(f"{x['rule']}:{x.get('record_id') or x.get('intent_id')}" for x in xs))
+    for c in v.get("consent_cases", []):
+        got = check_consent(c["intents"], c.get("withdrawals", []), c["records"])
+        same(f"consent: {c['name']}: rules broken", ids(got["violations"]), ids(c["violations"]))
+        same(f"consent: {c['name']}: claims beyond the facts", ids(got["misstated"]), ids(c["misstated"]))
+        same(f"consent: {c['name']}: rules the facts cannot settle", ids(got["unverified"]), ids(c["unverified"]))
+    for c in v.get("period_cases", []):
+        got = check_period(c["period"], c["records"])
+        same(f"period: {c['name']}", " ".join(sorted(x["rule"] for x in got["problems"])), " ".join(sorted(c["problems"])))
+    for c in v.get("period_chains", []):
+        got = check_period_chain(c["periods"])
+        same(f"period chain: {c['name']}", " ".join(sorted(x["rule"] for x in got["problems"])), " ".join(sorted(c["problems"])))
     failed = sum(1 for r in results if not r["ok"])
     return {"spec": v.get("spec"), "passed": len(results) - failed, "failed": failed, "results": results}

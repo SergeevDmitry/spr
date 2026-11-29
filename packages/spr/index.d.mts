@@ -45,10 +45,33 @@ export declare const INTENT_SCHEMA_PATTERN: RegExp;
 export declare function checkRecord(payload: unknown): CoreCheck;
 export declare function checkIntent(payload: unknown): CoreCheck;
 
-export interface PackageCheck { kind: "book" | "package"; ok: boolean; trust: "expected-key" | "untrusted" | "consistency-only"; signers: string[]; expected_keys: string[]; passed: number; failed: number; results: { what: string; ok: boolean; detail: string }[] }
+export type ConsentRuleId = "C1" | "C2" | "C3" | "C4" | "C5" | "C6" | "C7" | "C8" | "C9" | "I1" | "B1" | "M1";
+export interface RuleFinding { rule: string; name: string; record_id?: string; intent_id?: string; detail: string }
+export interface PackageCheck { kind: "book" | "package"; ok: boolean; trust: "expected-key" | "untrusted" | "consistency-only"; signers: string[]; expected_keys: string[]; passed: number; failed: number; results: { what: string; ok: boolean; detail: string }[];
+  /** RFC 0002 (proposed): payments that break a consent rule, and rules the facts in the package cannot settle. */
+  consent: { ok: boolean; violations: RuleFinding[]; unverified: RuleFinding[] } }
 export declare const KEY_ROTATION_SCHEMA: "luca.key-rotation/0.1";
 export declare function checkKeyHandover(row: any, keys: Map<string, any> | Record<string, any>): { ok: boolean; detail: string };
 export declare const PACKAGE_FILES: string[];
 export declare function checkRecordSet(payloads: any[]): { ok: boolean; problems: string[] };
 /** expectedKeys: the company's public keys (PEM) or key IDs, from the company itself. Without them the result is consistency only. */
 export declare function verifyPackage(read: (name: string) => Buffer | null, opts?: { expectedKeys?: string[] }): PackageCheck;
+
+// ---- RFC 0002 (proposed): consent rules a checker works out for itself ----
+export declare const CONSENT_SKEW_SECONDS: 120;
+export declare const CONSENT_RULES: Record<ConsentRuleId, { name: string; text: string }>;
+export declare function payeeKey(v: string | { scheme?: string | null; value: string } | null | undefined): string | null;
+export declare function currentVersions<T extends { record_id: string; supersedes?: string | null }>(payloads: T[]): T[];
+export declare function checkConsent(set: { intents?: any[]; withdrawals?: any[]; records?: any[] }): { ok: boolean; violations: RuleFinding[]; misstated: RuleFinding[]; unverified: RuleFinding[] };
+
+// ---- RFC 0003 (proposed): period statements ----
+export interface PeriodStatement { schema: "luca.period/0.1"; entity: string; from: string; to: string; time_zone: string; closed_at: string; version: number; supersedes: string | null;
+  records: { count: number; root: string }; totals: { currency: string; direction: "inflow" | "outflow"; amount_minor: number; payments: number }[];
+  previous: { sha256: string; to: string } | null; producer: unknown; reason?: string }
+export declare const PERIOD_SCHEMA: "luca.period/0.1";
+export declare const PERIOD_RULES: Record<"P1" | "P2" | "P3" | "P4" | "P5" | "P6", { name: string; text: string }>;
+export declare function recordsInPeriod<T extends { settled_on?: string | null }>(payloads: T[], from: string, to: string): T[];
+export declare function periodTotals(payloads: any[]): PeriodStatement["totals"];
+export declare function buildPeriod(opts: { entity: string; from: string; to: string; timeZone?: string; records: any[]; previous?: PeriodStatement | null; closedAt: string; producer?: unknown; supersedes?: PeriodStatement | null }): PeriodStatement;
+export declare function checkPeriod(period: unknown, records?: any[]): { ok: boolean; problems: { rule: string; name: string; detail: string }[] };
+export declare function checkPeriodChain(periods?: PeriodStatement[]): { ok: boolean; problems: { rule: string; name: string; detail: string }[] };
