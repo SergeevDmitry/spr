@@ -235,12 +235,20 @@ class LargeBook(unittest.TestCase):
         import time as _t
         with tempfile.TemporaryDirectory() as d:
             book = SprBook(dir=d, agent_id="agt_big", entity="Example Co")
-            for k in range(1500):
+
+            # Three batches of 50 into a nearly empty book, then three into the 1,600-record book; the fastest batch of
+            # each is compared, so a slow or busy machine slows both and only a cost that grows with the book fails.
+            def batch(tag):
+                t = _t.perf_counter()
+                for k in range(50):
+                    book.seal(rail="stripe", source_id=f"pi_{tag}_{k}", amount_minor=1, currency="USD", occurred_at="2026-10-28T12:00:00Z")
+                return _t.perf_counter() - t
+
+            early = min(batch(f"early{n}") for n in range(3))
+            for k in range(1300):
                 book.seal(rail="stripe", source_id=f"pi_{k}", amount_minor=100, currency="USD", occurred_at="2026-10-28T12:00:00Z")
-            t = _t.monotonic()
-            for k in range(100):
-                book.seal(rail="stripe", source_id=f"pi_late_{k}", amount_minor=1, currency="USD", occurred_at="2026-10-28T12:00:00Z")
-            self.assertLess(_t.monotonic() - t, 5)
+            late = min(batch(f"late{n}") for n in range(3))
+            self.assertLess(late, early * 3 + 0.25, f"the fastest of 3 batches of 50 seals took {early:.3f} s early and {late:.3f} s late")
             parts = book.package_parts(max_records=500)
             self.assertEqual(len(parts), 4)
             for p in parts:
